@@ -422,16 +422,23 @@ fn hashFile(io: Io, dir: Io.Dir, sub_path: []const u8) !manifest.Digest {
 /// file, the digest of where it points. A stamp does not follow a link to a
 /// directory, but it knows when one is added, removed or pointed elsewhere.
 fn hashEntry(io: Io, absolute: []const u8) !manifest.Digest {
-    return hashFile(io, .cwd(), absolute) catch |err| {
-        var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
-        const len = Io.Dir.cwd().readLink(io, absolute, &buffer) catch return err;
-        var hasher = std.Build.Cache.hasher_init;
-        hasher.update("link to ");
-        hasher.update(buffer[0..len]);
-        var digest: manifest.Digest = undefined;
-        hasher.final(&digest);
-        return digest;
+    // Asked before anything is opened: a device or a pipe behind a link can
+    // be read without end, or not at all.
+    const stat = Io.Dir.cwd().statFile(io, absolute, .{});
+    if (stat) |found| {
+        if (found.kind == .file) return hashFile(io, .cwd(), absolute);
+    } else |_| {}
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const len = Io.Dir.cwd().readLink(io, absolute, &buffer) catch {
+        _ = try stat;
+        return error.NotAFile;
     };
+    var hasher = std.Build.Cache.hasher_init;
+    hasher.update("link to ");
+    hasher.update(buffer[0..len]);
+    var digest: manifest.Digest = undefined;
+    hasher.final(&digest);
+    return digest;
 }
 
 /// Every regular file and link under the directory at `absolute`, as a
@@ -1034,10 +1041,12 @@ test "a link in a recorded directory is recorded: a file's contents through it, 
     try dir.symLink(TestProject.io, "../../fixtures/one.txt", "app/test/data/one.txt", .{});
     try dir.symLink(TestProject.io, "../../fixtures", "app/test/data/more", .{ .is_directory = true });
     try dir.symLink(TestProject.io, "nowhere.txt", "app/test/data/lost.txt", .{});
+    // Reading this one for its contents would never end.
+    try dir.symLink(TestProject.io, "/dev/zero", "app/test/data/endless", .{});
 
     try testing.expectEqual(Outcome.ok, try record(project.env(), options));
-    try testing.expect(std.mem.find(u8, project.out.written(), " records the 11 files behind ") != null);
-    try testing.expectStringStartsWith(project.err.written(), "zest: note: 2 of them are links that lead to no file, such as app/test/data/");
+    try testing.expect(std.mem.find(u8, project.out.written(), " records the 12 files behind ") != null);
+    try testing.expectStringStartsWith(project.err.written(), "zest: note: 3 of them are links that lead to no file, such as app/test/data/");
     const written = try stamp.parse(project.arena.allocator(), try dir.readFileAlloc(
         TestProject.io,
         "my-tests.stamp.json",
