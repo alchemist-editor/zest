@@ -1,0 +1,45 @@
+name: Set up zest
+description: Build zest with the Zig on PATH and add it to PATH for the steps that follow.
+inputs:
+  optimize:
+    description: How zest is built. Debug builds fastest; ReleaseSafe runs fastest.
+    default: ReleaseSafe
+outputs:
+  bin:
+    description: The directory the zest executable is in.
+    value: ${{ steps.unix.outputs.bin || steps.windows.outputs.bin }}
+runs:
+  using: composite
+  steps:
+    # Built from this action's own checkout, at the ref the workflow names,
+    # into the Zig cache the job already has: a run after the first is a
+    # cache hit. Needs Zig 0.17 on PATH (mlugg/setup-zig, or the runner's).
+    - name: Build zest
+      id: unix
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        OPTIMIZE: ${{ inputs.optimize }}
+      run: |
+        set -euo pipefail
+        prefix="$RUNNER_TEMP/zest"
+        zig build --build-file "$GITHUB_ACTION_PATH/build.zig" -Doptimize="$OPTIMIZE" --prefix "$prefix"
+        echo "$prefix/bin" >> "$GITHUB_PATH"
+        echo "bin=$prefix/bin" >> "$GITHUB_OUTPUT"
+        "$prefix/bin/zest" version
+    - name: Build zest
+      id: windows
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        OPTIMIZE: ${{ inputs.optimize }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $prefix = Join-Path $env:RUNNER_TEMP 'zest'
+        zig build --build-file (Join-Path $env:GITHUB_ACTION_PATH 'build.zig') "-Doptimize=$env:OPTIMIZE" --prefix $prefix
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $bin = Join-Path $prefix 'bin'
+        $bin >> $env:GITHUB_PATH
+        "bin=$bin" >> $env:GITHUB_OUTPUT
+        & (Join-Path $bin 'zest.exe') version
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
