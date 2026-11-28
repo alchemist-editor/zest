@@ -331,7 +331,8 @@ fn addWholeRun(b: *std.Build, test_step: *std.Build.Step, exe: *std.Build.Step.C
     const junit = whole.addPrefixedOutputFileArg("--junit=", "zest-test.xml");
     whole.addFileInput(b.path("build.zig"));
     whole.addFileInput(b.path("build.zig.zon"));
-    whole.expectStdOutMatch(" passed in ");
+    // A system that cannot make a link skips the test that needs one.
+    whole.expectStdOutMatch(" passed");
     whole.expectStdOutMatch(" records the ");
     whole.expectStdOutMatch(" files behind ");
     test_step.dependOn(&whole.step);
