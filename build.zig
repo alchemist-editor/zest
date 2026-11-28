@@ -60,6 +60,11 @@ pub const RunOptions = struct {
     quiet: bool = false,
     show_output: bool = false,
     slowest: ?usize = null,
+    /// Where the test binary runs, for tests that read files by a path
+    /// relative to somewhere else, such as a repository's root above this
+    /// build root. Default: the caller's build root. zest itself stays in
+    /// the build root, so the paths below do not move with it.
+    cwd: ?std.Build.LazyPath = null,
 
     /// Files zest writes, and for `timings` reads first. Each is a path
     /// relative to the caller's build root, where the run starts.
@@ -124,6 +129,7 @@ pub fn addRun(b: *std.Build, tests: *std.Build.Step.Compile, options: RunOptions
     if (options.quiet) run.addArg("--quiet");
     if (options.show_output) run.addArg("--show-output");
     if (options.slowest) |slowest| run.addArgs(&.{ "--slowest", b.fmt("{d}", .{slowest}) });
+    if (options.cwd) |directory| run.addPrefixedDirectoryArg("--cwd=", directory);
     if (options.timings) |path| run.addArgs(&.{ "--timings", path });
     if (options.report) |path| run.addArgs(&.{ "--report", path });
     if (options.junit) |path| run.addArgs(&.{ "--junit", path });

@@ -256,6 +256,7 @@ const run = zest.addRun(b, tests, .{
 | --- | --- |
 | `filters`, `only`, `skip` | Which tests: texts a name must contain, and name lists as `LazyPath`s. |
 | `shards`, `timeout_seconds`, `seed` | How they run. `shards` is `.auto` or `.{ .count = N }`. |
+| `cwd` | Where the test binary runs, as a `LazyPath`: `b.path("../..")` for tests that read files from a repository's root above the build root. zest stays in the build root, so the other paths do not move. |
 | `quiet`, `show_output`, `slowest` | What is shown. |
 | `timings`, `report`, `junit` | Files to write. |
 | `stamp` | `.path`, `.key`, `.also`, and `.root` for a build root that is not the repository's. |
