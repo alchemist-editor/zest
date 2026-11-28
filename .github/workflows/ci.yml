@@ -34,5 +34,8 @@ jobs:
       - name: The build helper, from a project that depends on zest
         working-directory: test/consumer
         run: zig build zest --summary all
-      - name: Release build
-        run: zig build -Doptimize=ReleaseSafe
+      # The action this repository is: a ReleaseSafe build, put on PATH.
+      - name: Set up zest, as a workflow that uses it would
+        uses: ./
+      - name: zest from PATH
+        run: zest version

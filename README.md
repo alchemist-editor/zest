@@ -269,6 +269,28 @@ does not cover: `b.installArtifact` it to have `zest fresh` beside your own
 programs. `test/consumer` is a small project that does all of this, and CI
 builds it on every system.
 
+## In GitHub Actions
+
+The repository is also an action: it builds zest with the Zig the job has
+and puts it on `PATH`. The build lands in the job's Zig cache, so a job that
+keeps one pays for it once.
+
+```yaml
+- uses: mlugg/setup-zig@v2
+  with:
+    version: 0.17.0
+- uses: alchemist-editor/zest@COMMIT   # pin a commit
+- run: |
+    zig build install                  # a build that installs its test binary
+    zest run zig-out/bin/my-tests --junit results.xml \
+      --stamp "$ZIG_LOCAL_CACHE_DIR/my-tests.stamp.json" --key "zig 0.17.0, Debug, $RUNNER_OS"
+```
+
+`optimize` (default `ReleaseSafe`) is how zest is built. The `bin` output is
+the directory the executable is in. For a test binary installed outside the
+cache it was built in, and a cache that is not `.zig-cache` in the build
+root, give `--cache-dir` and `--build-root`.
+
 ## How it behaves
 
 **Shards.** Tests in a shard share a process, as they do under `zig build
@@ -331,4 +353,5 @@ has the same `tests` shape and works as `--timings` input.
 | `src/junit.zig` | The results as JUnit XML. |
 | `build.zig` | The build, and `addRun` for a project that depends on zest. |
 | `test/fixture.zig` | Tests that fail, leak, crash and hang on purpose; `zig build test` checks what zest makes of them, and that zest finds what the binary was built from. |
+| `action.yml` | The GitHub Actions step: build zest, add it to `PATH`. |
 | `test/consumer/` | A project that depends on zest and runs its tests with `addRun`. |
