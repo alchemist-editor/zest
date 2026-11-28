@@ -25,6 +25,9 @@ pub fn build(b: *std.Build) void {
         .shards = .{ .count = 2 },
         .timeout_seconds = 30,
         .skip = &.{b.path("not-here.txt")},
+        // The tests read their file from here; what zest writes below still
+        // lands in this build root.
+        .cwd = b.path("data"),
         .timings = "zig-out/zest/timings.json",
         .report = "zig-out/zest/results.json",
         .junit = "zig-out/zest/results.xml",

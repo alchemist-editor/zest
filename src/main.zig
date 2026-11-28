@@ -82,6 +82,27 @@ pub fn main(init: std.process.Init) !void {
     std.process.exit(@backingInt(exit));
 }
 
+/// The test binary's path for a child that starts in another directory than
+/// zest is in, `here`: a path relative to `here` would not be found from
+/// there. A bare name is left for the system to look up.
+fn binaryFrom(arena: std.mem.Allocator, here: []const u8, binary: []const u8) ![]const u8 {
+    if (std.fs.path.isAbsolute(binary) or std.fs.path.dirname(binary) == null) return binary;
+    return std.fs.path.resolveAlloc(arena, &.{ here, binary });
+}
+
+test "a relative test binary is found from where zest is, whatever --cwd says" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const here = try std.process.currentPathAlloc(std.testing.io, arena);
+    const relative = try std.fs.path.join(arena, &.{ ".", "out", "tests" });
+    const expected = try std.fs.path.join(arena, &.{ here, "out", "tests" });
+    try std.testing.expectEqualStrings(expected, try binaryFrom(arena, here, relative));
+    try std.testing.expectEqualStrings(expected, try binaryFrom(arena, here, expected));
+    try std.testing.expectEqualStrings("tests", try binaryFrom(arena, here, "tests"));
+}
+
 /// The tests a command works on: what the binary has, and which of them the
 /// options choose.
 const Chosen = struct {
@@ -96,7 +117,10 @@ fn choose(init: std.process.Init, options: cli.Options) !?Chosen {
     const io = init.io;
 
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.append(arena, options.binary);
+    try argv.append(arena, if (options.cwd == null)
+        options.binary
+    else
+        try binaryFrom(arena, try std.process.currentPathAlloc(io, arena), options.binary));
     try argv.appendSlice(arena, options.binary_args);
     try argv.append(arena, "--listen=-");
     try argv.append(arena, try std.fmt.allocPrint(arena, "--seed={d}", .{options.seed}));
