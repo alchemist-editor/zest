@@ -27,13 +27,6 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run zest's unit tests, then zest against the fixture test binary");
     const unit_tests = b.addTest(.{ .name = "zest-test", .root_module = root });
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
-    addFixtureRuns(b, test_step, exe, target);
-}
-
-/// Runs the built zest against `test/fixture.zig`, a test binary whose tests
-/// fail, leak, crash and hang on purpose, and checks what zest prints and
-/// how it exits.
-fn addFixtureRuns(b: *std.Build, test_step: *std.Build.Step, exe: *std.Build.Step.Compile, target: std.Build.ResolvedTarget) void {
     const fixture = b.addTest(.{
         .name = "fixture",
         .root_module = b.createModule(.{
@@ -42,7 +35,14 @@ fn addFixtureRuns(b: *std.Build, test_step: *std.Build.Step, exe: *std.Build.Ste
             .optimize = .Debug,
         }),
     });
+    addFixtureRuns(b, test_step, exe, fixture);
+    addSelectionRuns(b, test_step, exe, fixture);
+}
 
+/// Runs the built zest against `test/fixture.zig`, a test binary whose tests
+/// fail, leak, crash and hang on purpose, and checks what zest prints and
+/// how it exits.
+fn addFixtureRuns(b: *std.Build, test_step: *std.Build.Step, exe: *std.Build.Step.Compile, fixture: *std.Build.Step.Compile) void {
     const lists = b.addWriteFiles();
     const hangs = lists.add("hangs.txt",
         \\# Never returns.
@@ -138,6 +138,90 @@ fn addFixtureRuns(b: *std.Build, test_step: *std.Build.Step, exe: *std.Build.Ste
         wrong.expectStdErrMatch("before it listed its tests. Is it a Zig test binary?");
         test_step.dependOn(&wrong.step);
     }
+}
+
+/// Runs the built zest's `inputs`, `stamp` and `fresh` on what this build
+/// made, in the cache this build is using: the fixture binary came from one
+/// file of ours, and zest from its sources.
+fn addSelectionRuns(b: *std.Build, test_step: *std.Build.Step, exe: *std.Build.Step.Compile, fixture: *std.Build.Step.Compile) void {
+    {
+        const inputs = fixtureRun(b, test_step, exe, fixture, "inputs");
+        addRoots(b, inputs);
+        inputs.expectStdOutEqual("test/fixture.zig\n");
+    }
+    {
+        const inputs = b.addRunArtifact(exe);
+        inputs.addArg("inputs");
+        inputs.addArtifactArg(exe);
+        addRoots(b, inputs);
+        inputs.expectStdOutMatch("src/main.zig\n");
+        inputs.expectStdOutMatch("src/manifest.zig\n");
+        inputs.expectStdOutMatch("src/select.zig\n");
+        test_step.dependOn(&inputs.step);
+    }
+
+    // The stamp also holds the build script and the package file, which the
+    // step that writes it does not otherwise know it reads.
+    const record = fixtureRun(b, test_step, exe, fixture, "stamp");
+    addRoots(b, record);
+    record.addArgs(&.{ "--key", "the key" });
+    const stamp = record.addPrefixedOutputFileArg("--out=", "fixture.stamp.json");
+    record.addFileInput(b.path("build.zig"));
+    record.addFileInput(b.path("build.zig.zon"));
+    record.expectStdOutMatch(" records the 3 files behind ");
+    {
+        const fresh = freshRun(b, test_step, exe, stamp);
+        fresh.addArg("--root");
+        fresh.addDirectoryArg(b.path("."));
+        fresh.addArgs(&.{ "--key", "the key" });
+        fresh.expectStdOutMatch("zest: fresh: the 3 files in ");
+    }
+    {
+        // What it was written for is part of the question.
+        const other_key = freshRun(b, test_step, exe, stamp);
+        other_key.addArg("--root");
+        other_key.addDirectoryArg(b.path("."));
+        other_key.addArgs(&.{ "--key", "another" });
+        other_key.expectExitCode(1);
+        other_key.expectStdOutMatch(" was written for `the key`, and this is `another`\n");
+    }
+    {
+        // Asked about another directory, none of its files are there.
+        const elsewhere = freshRun(b, test_step, exe, stamp);
+        elsewhere.addArg("--root");
+        elsewhere.addDirectoryArg(b.path("src"));
+        elsewhere.expectExitCode(1);
+        elsewhere.expectStdOutMatch("zest: stale: none of the 3 files in ");
+    }
+    {
+        const missing = b.addRunArtifact(exe);
+        missing.addArgs(&.{ "fresh", "no-such-stamp.json" });
+        missing.expectExitCode(1);
+        missing.expectStdOutEqual("zest: stale: there is no stamp at no-such-stamp.json\n");
+        test_step.dependOn(&missing.step);
+    }
+}
+
+/// Says where this build ran and what paths are relative to, so the checks
+/// do not depend on where `zig build` was started or where its cache is.
+fn addRoots(b: *std.Build, run: *std.Build.Step.Run) void {
+    run.addArg("--build-root");
+    run.addDirectoryArg(b.path("."));
+    run.addArg("--root");
+    run.addDirectoryArg(b.path("."));
+}
+
+fn freshRun(
+    b: *std.Build,
+    test_step: *std.Build.Step,
+    exe: *std.Build.Step.Compile,
+    stamp: std.Build.LazyPath,
+) *std.Build.Step.Run {
+    const run = b.addRunArtifact(exe);
+    run.addArg("fresh");
+    run.addFileArg(stamp);
+    test_step.dependOn(&run.step);
+    return run;
 }
 
 fn fixtureRun(

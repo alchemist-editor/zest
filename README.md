@@ -10,6 +10,9 @@ the protocol `zig build test` uses, and adds what a large suite needs:
   running only the tests a change can affect.
 - **One bad test costs one result.** A test that crashes the process or runs
   past the timeout is recorded, and the rest of the tests still run.
+- **Skip a binary nothing changed for.** zest reads, from Zig's own cache,
+  every file a test binary was built from, and records them when its tests
+  pass. While none of them changes, there is nothing to build or run.
 
 zest needs no change to your tests, no custom test runner and no library:
 it talks to the stock runner inside the binary.
@@ -80,6 +83,9 @@ Slowest:
 ```
 zest run [options] TEST_BINARY [-- arguments for the test binary]
 zest list [options] TEST_BINARY [-- arguments for the test binary]
+zest inputs [options] TEST_BINARY
+zest stamp [options] TEST_BINARY --out FILE
+zest fresh [options] STAMP
 ```
 
 Which tests (`run` and `list`):
@@ -117,6 +123,87 @@ What is shown:
 
 zest exits 0 when every test passed or skipped, 1 when one failed, crashed,
 timed out or could not run, and 2 when zest itself could not run.
+
+## Skip what did not change
+
+A test binary's result stands until something it was built from changes.
+Zig's compiler already knows what that is: beside every output in the cache
+it keeps the list of files it read on the way, each with a digest of its
+contents. zest reads that list.
+
+```sh
+zest inputs zig-out/bin/my-tests
+```
+
+```
+c/add.c
+c/add.h
+src/note.txt
+src/root.zig
+tools/gen.zig
+tools/table.txt
+```
+
+That is every file of yours behind the binary: the sources the compiler
+reached from the root file, what they `@embedFile`, the C sources and headers
+of a library it links, and for a file a build step generated, the generator's
+own source and what it was run on. Nothing is guessed from imports or
+directory names, and a file the binary never reached is not listed.
+
+To skip a binary, record those files when its tests pass, and ask before the
+next build:
+
+```sh
+KEY="zig $(zig version), Debug"
+if zest fresh my-tests.stamp.json --key "$KEY"; then
+    echo "my-tests: nothing it was built from changed"
+else
+    zig build
+    zest run zig-out/bin/my-tests
+    zest stamp zig-out/bin/my-tests --out my-tests.stamp.json --key "$KEY"
+fi
+```
+
+`zest stamp` writes each file's path and a digest of its contents, plus
+`build.zig` and `build.zig.zon`. `zest fresh` hashes the same paths again:
+it exits 0 when every one matches, and 1, naming what differs, when a file
+changed, is gone, or there is no stamp yet. Because it compares contents, a
+fresh checkout, a touched file or a branch switched there and back are all
+still fresh, and the stamp can be kept in a CI cache and read on another
+machine.
+
+| Option | |
+| --- | --- |
+| `--root DIR` | The directory paths are relative to. Default: the current directory. Use the same one for `stamp` and `fresh`; in CI, the repository's root. |
+| `--key TEXT` | `stamp`, `fresh`: what else the result depends on. A stamp written under another key is stale. |
+| `--also PATH` | `stamp`: record PATH too, a file or every file in a directory. For what the tests read when they run. Repeat for more. |
+| `--out FILE` | `stamp`: the stamp to write. |
+| `--build-root DIR` | `inputs`, `stamp`: where the build ran. Default: the directory a `.zig-cache` is in, else the current one. |
+| `--cache-dir DIR` | `inputs`, `stamp`: the cache the binary was built in, for a copy outside it. Default: the nearest `.zig-cache` above the binary. |
+
+What a stamp holds, and what it leaves to you:
+
+- **Your files, by content.** Anything under `--root` is recorded relative
+  to it. A file outside it is recorded where it is on this machine, and
+  `stamp` says so.
+- **Files the tests read at run time are yours to name**, with `--also`. The
+  compiler never saw them. A directory given to `--also` is recorded whole,
+  so a file added to it makes the stamp stale too (`.git`, `.zig-cache`,
+  `zig-out` and `zig-pkg` inside it are left out).
+- **The compiler, the target and the build's options go in `--key`.** The
+  Zig lib's files and the `builtin.zig` Zig generates per target and mode
+  are not hashed again; the stamp counts them under `unchecked`. Fetched
+  packages are covered by the hashes in `build.zig.zon`. A build script
+  split over several files, or one that reads the environment, needs those
+  in `--also` or the key.
+- **A stamp says nothing about a run you filtered.** Write one after the
+  whole binary passed.
+
+`stamp` refuses a binary whose files changed after it was built, since those
+are not what the tests ran on. Both commands need the cache the binary was
+built in: `zig build` always has one, and the binary can be the cached one or
+an installed copy of it. A binary from `zig test -femit-bin=...` leaves no
+record there. Zig keeps the record of each target's latest build only.
 
 ## How it behaves
 
@@ -157,13 +244,12 @@ has the same `tests` shape and works as `--timings` input.
 
 ## What is next
 
-- Changed-code selection: `zest` works out the `--only` list itself.
-  - By test binary, exactly, from the files Zig's cache manifest says the
-    binary was built from: when none of them changed, the binary need not
-    run at all.
-  - By test, from a map of which source files each test executes. This is
-    experimental: on a suite made mostly of tests that drive a whole
-    application, most changes still select most of the suite.
+- Selection by test, inside a binary that does have to run: `zest` works out
+  the `--only` list from a map of which source files each test executes.
+  This is experimental: on a suite made mostly of tests that drive a whole
+  application, most changes still select most of the suite.
+- `zest run --stamp FILE`, which writes the stamp itself when every test of
+  the binary ran and passed.
 - JUnit output for CI dashboards.
 - A `zest.addRun(b, tests, .{})` helper for `build.zig`.
 
@@ -176,5 +262,8 @@ has the same `tests` shape and works as `--timings` input.
 | `src/plan.zig` | Which tests run, and how they are split over shards. |
 | `src/run.zig` | The test protocol: one shard, one process at a time. |
 | `src/timings.zig` | The timings file. |
+| `src/manifest.zig` | Zig's cache manifests: the files an output was built from. |
+| `src/stamp.zig` | The stamp file, and what differs from it. |
+| `src/select.zig` | `inputs`, `stamp` and `fresh`: reads the cache and hashes the files. |
 | `src/report.zig` | The lines, the summary and the results file. |
-| `test/fixture.zig` | Tests that fail, leak, crash and hang on purpose; `zig build test` checks what zest makes of them. |
+| `test/fixture.zig` | Tests that fail, leak, crash and hang on purpose; `zig build test` checks what zest makes of them, and that zest finds what the binary was built from. |

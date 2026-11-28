@@ -1,5 +1,5 @@
 //! zest: runs the tests in a Zig test binary, chosen by name, spread over
-//! shards and timed one by one.
+//! shards and timed one by one, and says whether a binary has to run again.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -10,6 +10,7 @@ const cli = @import("cli.zig");
 const plan = @import("plan.zig");
 const report = @import("report.zig");
 const run = @import("run.zig");
+const select = @import("select.zig");
 const timings = @import("timings.zig");
 
 pub const version = @import("build_options").version;
@@ -19,8 +20,17 @@ const file_limit = 256 * 1024 * 1024;
 
 const Exit = enum(u8) {
     ok = 0,
+    /// Also `fresh` finding a stamp stale: the tests have to run.
     tests_failed = 1,
     could_not_run = 2,
+
+    fn of(outcome: select.Outcome) Exit {
+        return switch (outcome) {
+            .ok => .ok,
+            .stale => .tests_failed,
+            .failed => .could_not_run,
+        };
+    }
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -52,6 +62,26 @@ pub fn main(init: std.process.Init) !void {
         },
         .list => |options| try listTests(init, stdout, options),
         .run => |options| try runTests(init, stdout, options),
+        .inputs, .stamp, .fresh => exit: {
+            var stderr_buffer: [1024]u8 = undefined;
+            var stderr_writer: Io.File.Writer = .init(.stderr(), io, &stderr_buffer);
+            const env: select.Env = .{
+                .arena = arena,
+                .gpa = init.gpa,
+                .io = io,
+                .out = stdout,
+                .err = &stderr_writer.interface,
+            };
+            const outcome = switch (command) {
+                .inputs => |source| try select.inputs(env, source),
+                .stamp => |options| try select.record(env, options),
+                .fresh => |options| try select.fresh(env, options),
+                else => unreachable,
+            };
+            try stdout.flush();
+            try stderr_writer.interface.flush();
+            break :exit .of(outcome);
+        },
     };
     try stdout.flush();
     std.process.exit(@backingInt(exit));
@@ -281,6 +311,7 @@ test {
     _ = plan;
     _ = report;
     _ = run;
+    _ = select;
     _ = timings;
 }
 
