@@ -505,7 +505,7 @@ pub fn record(env: Env, options: cli.Stamp) !Outcome {
         .trees = trees.items,
         .files = recorded,
     });
-    Io.Dir.cwd().writeFile(io, .{ .sub_path = options.out, .data = text }) catch |err| {
+    writeFile(io, options.out, text) catch |err| {
         try env.fail("unable to write {s}: {t}", .{ options.out, err });
         return .failed;
     };
@@ -520,6 +520,13 @@ pub fn record(env: Env, options: cli.Stamp) !Outcome {
         );
     }
     return .ok;
+}
+
+/// Writes a file zest was asked for, making the directory it goes in: the
+/// first run of a build has no `zig-out` or reports directory yet.
+pub fn writeFile(io: Io, path: []const u8, data: []const u8) !void {
+    if (std.fs.path.dirname(path)) |parent| try Io.Dir.cwd().createDirPath(io, parent);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
 }
 
 pub fn fresh(env: Env, options: cli.Fresh) !Outcome {

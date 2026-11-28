@@ -37,6 +37,114 @@ pub fn build(b: *std.Build) void {
     });
     addFixtureRuns(b, test_step, exe, fixture);
     addSelectionRuns(b, test_step, exe, fixture);
+    addWholeRun(b, test_step, exe, unit_tests);
+}
+
+/// What `addRun` takes: `zest run`'s options, with paths as a build script
+/// has them.
+pub const RunOptions = struct {
+    /// The name zest has in the caller's `build.zig.zon`.
+    dependency: []const u8 = "zest",
+    /// How zest itself is built. Its tests are built as the caller made them.
+    optimize: std.builtin.OptimizeMode = .ReleaseSafe,
+
+    /// Only tests whose name contains one of these.
+    filters: []const []const u8 = &.{},
+    /// Lists of test names, one a line: only these tests, and not these.
+    only: []const std.Build.LazyPath = &.{},
+    skip: []const std.Build.LazyPath = &.{},
+
+    shards: Shards = .{ .count = 1 },
+    timeout_seconds: ?f64 = null,
+    seed: ?u32 = null,
+    quiet: bool = false,
+    show_output: bool = false,
+    slowest: ?usize = null,
+
+    /// Files zest writes, and for `timings` reads first. Each is a path
+    /// relative to the caller's build root, where the run starts.
+    timings: ?[]const u8 = null,
+    report: ?[]const u8 = null,
+    junit: ?[]const u8 = null,
+    stamp: ?Stamp = null,
+
+    /// Arguments for the test binary itself.
+    binary_args: []const []const u8 = &.{},
+    /// Whether `zig build STEP -- --filter parser` reaches zest.
+    passthru: bool = true,
+
+    pub const Shards = union(enum) {
+        count: usize,
+        /// Half the cores, 1 to 8.
+        auto,
+    };
+
+    /// Written when every test of the binary ran and passed. Its paths are
+    /// relative to the caller's build root unless `root` says otherwise.
+    pub const Stamp = struct {
+        path: []const u8,
+        /// What else the result depends on: the compiler, the target, the
+        /// build's options. `zest fresh` is asked with the same one.
+        key: []const u8 = "",
+        /// Files and directories the tests read when they run, relative to
+        /// the build root.
+        also: []const []const u8 = &.{},
+        /// The directory recorded paths are relative to, for a build root
+        /// that is not the repository's.
+        root: ?std.Build.LazyPath = null,
+    };
+};
+
+/// For a `build.zig` that has zest as a dependency: a step that runs
+/// `tests`, an `addTest` artifact, through zest. It runs every time it is
+/// asked for, in the caller's build root.
+///
+///     const zest = @import("zest");
+///     const run = zest.addRun(b, tests, .{ .shards = .auto });
+///     b.step("zest", "Run the tests through zest").dependOn(&run.step);
+pub fn addRun(b: *std.Build, tests: *std.Build.Step.Compile, options: RunOptions) *std.Build.Step.Run {
+    const run = b.addRunArtifact(artifact(b, options));
+    // What it prints is the point, and the files it writes are not outputs
+    // the build knows of: never a cached step.
+    run.has_side_effects = true;
+    run.setCwd(b.path("."));
+    run.setName(b.fmt("zest run {s}", .{tests.name}));
+
+    run.addArg("run");
+    run.addArtifactArg(tests);
+    for (options.filters) |filter| run.addArgs(&.{ "--filter", filter });
+    for (options.only) |list| run.addPrefixedFileArg("--only=", list);
+    for (options.skip) |list| run.addPrefixedFileArg("--skip=", list);
+    switch (options.shards) {
+        .count => |count| if (count != 1) run.addArgs(&.{ "--shards", b.fmt("{d}", .{count}) }),
+        .auto => run.addArgs(&.{ "--shards", "auto" }),
+    }
+    if (options.timeout_seconds) |seconds| run.addArgs(&.{ "--timeout", b.fmt("{d}", .{seconds}) });
+    if (options.seed) |seed| run.addArgs(&.{ "--seed", b.fmt("{d}", .{seed}) });
+    if (options.quiet) run.addArg("--quiet");
+    if (options.show_output) run.addArg("--show-output");
+    if (options.slowest) |slowest| run.addArgs(&.{ "--slowest", b.fmt("{d}", .{slowest}) });
+    if (options.timings) |path| run.addArgs(&.{ "--timings", path });
+    if (options.report) |path| run.addArgs(&.{ "--report", path });
+    if (options.junit) |path| run.addArgs(&.{ "--junit", path });
+    if (options.stamp) |stamp| {
+        run.addArgs(&.{ "--stamp", stamp.path, "--key", stamp.key });
+        for (stamp.also) |path| run.addArgs(&.{ "--also", path });
+        run.addPrefixedDirectoryArg("--build-root=", b.path("."));
+        run.addPrefixedDirectoryArg("--root=", stamp.root orelse b.path("."));
+    }
+    if (options.passthru) run.addPassthruArgs();
+    if (options.binary_args.len > 0) {
+        run.addArg("--");
+        run.addArgs(options.binary_args);
+    }
+    return run;
+}
+
+/// The zest executable of the caller's dependency, for a step `addRun` does
+/// not cover: `zest fresh`, or installing it beside the caller's own.
+pub fn artifact(b: *std.Build, options: RunOptions) *std.Build.Step.Compile {
+    return b.dependency(options.dependency, .{ .optimize = options.optimize }).artifact("zest");
 }
 
 /// Runs the built zest against `test/fixture.zig`, a test binary whose tests
@@ -124,6 +232,13 @@ fn addFixtureRuns(b: *std.Build, test_step: *std.Build.Step, exe: *std.Build.Ste
         outdated.expectStdOutMatch("\n1 passed in ");
     }
     {
+        // A run with a failure writes no stamp, whatever it was asked.
+        const failing = fixtureRun(b, test_step, exe, fixture, "run");
+        failing.addArgs(&.{ "--filter", "fixture.test.fails", "--quiet", "--stamp", "never-written.stamp.json" });
+        failing.expectExitCode(1);
+        failing.expectStdErrMatch("zest: note: never-written.stamp.json is not written: not every test passed\n");
+    }
+    {
         const unreadable = fixtureRun(b, test_step, exe, fixture, "run");
         unreadable.addArgs(&.{ "--skip", "no-such-list.txt" });
         unreadable.expectExitCode(2);
@@ -199,6 +314,52 @@ fn addSelectionRuns(b: *std.Build, test_step: *std.Build.Step, exe: *std.Build.S
         missing.expectExitCode(1);
         missing.expectStdOutEqual("zest: stale: there is no stamp at no-such-stamp.json\n");
         test_step.dependOn(&missing.step);
+    }
+}
+
+/// Runs zest's own unit tests through the built zest, all of them: the one
+/// run here that may write a stamp. Checks the stamp and the JUnit file it
+/// leaves, and that a run of some tests, or one with a failure, leaves none.
+fn addWholeRun(b: *std.Build, test_step: *std.Build.Step, exe: *std.Build.Step.Compile, unit_tests: *std.Build.Step.Compile) void {
+    const whole = b.addRunArtifact(exe);
+    whole.addArg("run");
+    whole.addArtifactArg(unit_tests);
+    addRoots(b, whole);
+    whole.setCwd(b.path("."));
+    whole.addArgs(&.{ "--quiet", "--key", "the key" });
+    const stamp = whole.addPrefixedOutputFileArg("--stamp=", "zest-test.stamp.json");
+    const junit = whole.addPrefixedOutputFileArg("--junit=", "zest-test.xml");
+    whole.addFileInput(b.path("build.zig"));
+    whole.addFileInput(b.path("build.zig.zon"));
+    whole.expectStdOutMatch(" passed in ");
+    whole.expectStdOutMatch(" records the ");
+    whole.expectStdOutMatch(" files behind ");
+    test_step.dependOn(&whole.step);
+    {
+        const fresh = freshRun(b, test_step, exe, stamp);
+        fresh.addArg("--root");
+        fresh.addDirectoryArg(b.path("."));
+        fresh.addArgs(&.{ "--key", "the key" });
+        fresh.expectStdOutMatch("zest: fresh: the ");
+    }
+    test_step.dependOn(&b.addCheckFile(junit, .{ .expected_matches = &.{
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites name=\"zest-test\" tests=\"",
+        "\" failures=\"0\" errors=\"0\" skipped=\"0\" time=\"",
+        "<testcase classname=\"junit\" name=\"a long message is cut between characters\" time=\"",
+        "</testsuite>\n</testsuites>\n",
+    } }).step);
+
+    {
+        // Some of the tests: their passing says nothing about the rest.
+        const part = b.addRunArtifact(exe);
+        part.addArg("run");
+        part.addArtifactArg(unit_tests);
+        part.setCwd(b.path("."));
+        part.addArgs(&.{ "--quiet", "--filter", "junit.test.", "--stamp", "never-written.stamp.json" });
+        part.expectStdErrMatch("zest: note: never-written.stamp.json is not written: this run had ");
+        part.expectStdErrMatch(" tests, and a stamp speaks for all of them\n");
+        part.expectStdOutMatch(" passed in ");
+        test_step.dependOn(&part.step);
     }
 }
 
