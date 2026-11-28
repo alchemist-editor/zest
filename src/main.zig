@@ -7,6 +7,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const cli = @import("cli.zig");
+const junit = @import("junit.zig");
 const plan = @import("plan.zig");
 const report = @import("report.zig");
 const run = @import("run.zig");
@@ -51,6 +52,16 @@ pub fn main(init: std.process.Init) !void {
         },
     };
 
+    var stderr_buffer: [1024]u8 = undefined;
+    var stderr_writer: Io.File.Writer = .init(.stderr(), io, &stderr_buffer);
+    const env: select.Env = .{
+        .arena = arena,
+        .gpa = init.gpa,
+        .io = io,
+        .out = stdout,
+        .err = &stderr_writer.interface,
+    };
+
     const exit: Exit = switch (command) {
         .help => exit: {
             try stdout.writeAll(cli.usage);
@@ -61,29 +72,13 @@ pub fn main(init: std.process.Init) !void {
             break :exit .ok;
         },
         .list => |options| try listTests(init, stdout, options),
-        .run => |options| try runTests(init, stdout, options),
-        .inputs, .stamp, .fresh => exit: {
-            var stderr_buffer: [1024]u8 = undefined;
-            var stderr_writer: Io.File.Writer = .init(.stderr(), io, &stderr_buffer);
-            const env: select.Env = .{
-                .arena = arena,
-                .gpa = init.gpa,
-                .io = io,
-                .out = stdout,
-                .err = &stderr_writer.interface,
-            };
-            const outcome = switch (command) {
-                .inputs => |source| try select.inputs(env, source),
-                .stamp => |options| try select.record(env, options),
-                .fresh => |options| try select.fresh(env, options),
-                else => unreachable,
-            };
-            try stdout.flush();
-            try stderr_writer.interface.flush();
-            break :exit .of(outcome);
-        },
+        .run => |options| try runTests(init, env, options),
+        .inputs => |source| .of(try select.inputs(env, source)),
+        .stamp => |options| .of(try select.record(env, options)),
+        .fresh => |options| .of(try select.fresh(env, options)),
     };
     try stdout.flush();
+    try stderr_writer.interface.flush();
     std.process.exit(@backingInt(exit));
 }
 
@@ -189,9 +184,10 @@ const Printer = struct {
     }
 };
 
-fn runTests(init: std.process.Init, stdout: *Io.Writer, options: cli.Options) !Exit {
+fn runTests(init: std.process.Init, env: select.Env, options: cli.Options) !Exit {
     const arena = init.arena.allocator();
     const io = init.io;
+    const stdout = env.out;
 
     const chosen = try choose(init, options) orelse return .could_not_run;
     const names = chosen.listing.names;
@@ -279,27 +275,49 @@ fn runTests(init: std.process.Init, stdout: *Io.Writer, options: cli.Options) !E
         const text = try timings.render(arena, names, measured, if (old_timings) |*t| t else null);
         wrote_files = writeFile(io, path, text) and wrote_files;
     }
+    const document: report.Document = .{
+        .zest_version = version,
+        .zig_version = chosen.listing.zig_version,
+        .binary = options.binary,
+        .names = names,
+        .chosen = tests,
+        .results = results,
+        .shard_count = shard_count,
+        .wall_nanoseconds = wall_nanoseconds,
+    };
     if (options.report) |path| {
         var out: Io.Writer.Allocating = .init(arena);
-        report.writeJson(&out.writer, .{
-            .zest_version = version,
-            .zig_version = chosen.listing.zig_version,
-            .binary = options.binary,
-            .names = names,
-            .chosen = tests,
-            .results = results,
-            .shard_count = shard_count,
-            .wall_nanoseconds = wall_nanoseconds,
-        }) catch return error.OutOfMemory;
+        report.writeJson(&out.writer, document) catch return error.OutOfMemory;
+        wrote_files = writeFile(io, path, out.written()) and wrote_files;
+    }
+    if (options.junit) |path| {
+        var out: Io.Writer.Allocating = .init(arena);
+        junit.write(&out.writer, document) catch return error.OutOfMemory;
         wrote_files = writeFile(io, path, out.written()) and wrote_files;
     }
 
-    if (!report.Counts.of(tests, results).ok()) return .tests_failed;
+    const passed = report.Counts.of(tests, results).ok();
+    if (options.stamp) |stamp| {
+        // A stamp says the binary's tests pass on the files it names. Only
+        // a run of all of them, all passing, has shown that, and a run with
+        // a failure has shown otherwise.
+        if (!passed) {
+            try select.discard(env, stamp.out);
+        } else if (tests.len != names.len) {
+            try env.err.print("zest: note: {s} is not written: this run had {d} of the binary's {d} tests, and a stamp speaks for all of them\n", .{
+                stamp.out, tests.len, names.len,
+            });
+        } else if (try select.record(env, stamp) != .ok) {
+            wrote_files = false;
+        }
+    }
+
+    if (!passed) return .tests_failed;
     return if (wrote_files) .ok else .could_not_run;
 }
 
 fn writeFile(io: Io, path: []const u8, text: []const u8) bool {
-    Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = text }) catch |err| {
+    select.writeFile(io, path, text) catch |err| {
         std.debug.print("zest: unable to write {s}: {t}\n", .{ path, err });
         return false;
     };
@@ -308,6 +326,7 @@ fn writeFile(io: Io, path: []const u8, text: []const u8) bool {
 
 test {
     _ = cli;
+    _ = junit;
     _ = plan;
     _ = report;
     _ = run;

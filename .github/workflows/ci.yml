@@ -31,5 +31,8 @@ jobs:
         run: zig fmt --check .
       - name: Unit tests and fixture runs
         run: zig build test --summary all
+      - name: The build helper, from a project that depends on zest
+        working-directory: test/consumer
+        run: zig build zest --summary all
       - name: Release build
         run: zig build -Doptimize=ReleaseSafe

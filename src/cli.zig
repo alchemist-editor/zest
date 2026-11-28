@@ -38,6 +38,8 @@ pub const usage =
     \\  --show-output     Show what passing tests wrote to stderr too.
     \\  --slowest N       List the N slowest tests at the end. Default 10.
     \\  --report FILE     Write every result to FILE as JSON.
+    \\  --junit FILE      Write every result to FILE as JUnit XML, for what
+    \\                    shows test results in CI.
     \\
     \\Whether a binary has to run again:
     \\  inputs            Print the files TEST_BINARY was built from, as Zig's
@@ -47,6 +49,10 @@ pub const usage =
     \\  fresh             Exit 0 while every file STAMP names is as it was:
     \\                    nothing to build or run. Exit 1 when one changed or
     \\                    there is no stamp.
+    \\  --stamp FILE      (run) When every test of the binary ran and passed,
+    \\                    write its stamp to FILE, as `zest stamp --out FILE`
+    \\                    would. When one did not pass, remove the stamp
+    \\                    there. Takes the options of stamp below.
     \\  --cache-dir DIR   (inputs, stamp) The Zig cache TEST_BINARY was built
     \\                    in, for a copy outside it. Default: the nearest
     \\                    .zig-cache above the binary.
@@ -91,6 +97,10 @@ pub const Options = struct {
     show_output: bool = false,
     slowest: usize = 10,
     report: ?[]const u8 = null,
+    junit: ?[]const u8 = null,
+    /// From `--stamp FILE`: what `zest stamp` would be asked after a run of
+    /// every test that passed. Its binary is `binary`.
+    stamp: ?Stamp = null,
 };
 
 /// A test binary and where to find what it was built from: what `inputs`
@@ -127,9 +137,9 @@ pub fn parse(arena: Allocator, args: []const []const u8, diagnostic: *[]const u8
 
     var cursor: Cursor = .{ .arena = arena, .args = args[1..], .diagnostic = diagnostic };
     const parsed: ?Command = if (std.mem.eql(u8, command, "run"))
-        if (try parseRun(&cursor)) |options| .{ .run = options } else null
+        if (try parseRun(&cursor, .run)) |options| .{ .run = options } else null
     else if (std.mem.eql(u8, command, "list"))
-        if (try parseRun(&cursor)) |options| .{ .list = options } else null
+        if (try parseRun(&cursor, .list)) |options| .{ .list = options } else null
     else if (std.mem.eql(u8, command, "inputs"))
         if (try parseStamp(&cursor, .inputs)) |stamp| .{ .inputs = stamp.source } else null
     else if (std.mem.eql(u8, command, "stamp"))
@@ -213,12 +223,17 @@ const Cursor = struct {
 
 const cli = @This();
 
-fn parseRun(cursor: *Cursor) Error!?Options {
+fn parseRun(cursor: *Cursor, command: enum { run, list }) Error!?Options {
     var options: Options = .{};
     var filters: std.ArrayList([]const u8) = .empty;
     var only: std.ArrayList([]const u8) = .empty;
     var skip: std.ArrayList([]const u8) = .empty;
     var binary: ?[]const u8 = null;
+    // `--stamp FILE` and the options that only mean something with it.
+    var stamp: Stamp = .{};
+    var stamp_out: ?[]const u8 = null;
+    var also: std.ArrayList([]const u8) = .empty;
+    var for_stamp: ?[]const u8 = null;
 
     while (cursor.next()) |item| switch (item) {
         .help => return null,
@@ -261,11 +276,38 @@ fn parseRun(cursor: *Cursor) Error!?Options {
                     return cursor.fail("--slowest takes a whole number, not `{s}`", .{value});
             } else if (option.is("--report")) {
                 options.report = try cursor.value(option);
+            } else if (option.is("--junit")) {
+                options.junit = try cursor.value(option);
+            } else if (command == .run and option.is("--stamp")) {
+                stamp_out = try cursor.value(option);
+            } else if (command == .run and option.is("--key")) {
+                stamp.key = try cursor.value(option);
+                for_stamp = for_stamp orelse option.name;
+            } else if (command == .run and option.is("--also")) {
+                try also.append(cursor.arena, try cursor.value(option));
+                for_stamp = for_stamp orelse option.name;
+            } else if (command == .run and option.is("--cache-dir")) {
+                stamp.source.cache_dir = try cursor.value(option);
+                for_stamp = for_stamp orelse option.name;
+            } else if (command == .run and option.is("--build-root")) {
+                stamp.source.build_root = try cursor.value(option);
+                for_stamp = for_stamp orelse option.name;
+            } else if (command == .run and option.is("--root")) {
+                stamp.source.root = try cursor.value(option);
+                for_stamp = for_stamp orelse option.name;
             } else return cursor.unknown(option);
         },
     };
 
     options.binary = binary orelse return cursor.fail("no test binary; try `zest help`", .{});
+    if (stamp_out) |out| {
+        stamp.source.binary = options.binary;
+        stamp.out = out;
+        stamp.also = try also.toOwnedSlice(cursor.arena);
+        options.stamp = stamp;
+    } else if (for_stamp) |name| {
+        return cursor.fail("{s} is for a stamp: give `run` a --stamp FILE to write", .{name});
+    }
     options.filters = try filters.toOwnedSlice(cursor.arena);
     options.only = try only.toOwnedSlice(cursor.arena);
     options.skip = try skip.toOwnedSlice(cursor.arena);
@@ -387,6 +429,8 @@ test "run takes its defaults from a bare binary" {
     try testing.expectEqual(0, options.seed);
     try testing.expectEqual(0, options.filters.len);
     try testing.expect(!options.quiet);
+    try testing.expectEqual(null, options.junit);
+    try testing.expectEqual(null, options.stamp);
 }
 
 test "run reads every option, spaced or with an equals sign" {
@@ -444,6 +488,34 @@ test "what is wrong with the arguments is said plainly" {
     try expectUsage(a, &.{ "run", "a", "--timeout", "soon" }, "--timeout takes seconds above zero, not `soon`");
     try expectUsage(a, &.{ "run", "a", "--seed", "-3" }, "--seed takes a whole number up to 4294967295, not `-3`");
     try expectUsage(a, &.{ "run", "a", "--slowest", "x" }, "--slowest takes a whole number, not `x`");
+}
+
+test "run writes JUnit XML and a stamp when asked" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const options = (try parseForTest(a, &.{
+        "run",         "--junit=results.xml", "--key",        "zig 0.17.0 Debug", "bin",
+        "--stamp",     "bin.stamp.json",      "--also",       "test/data",        "--root=..",
+        "--cache-dir", "c",                   "--build-root", "apps/editor",
+    })).run;
+    try testing.expectEqualStrings("results.xml", options.junit.?);
+    const stamp = options.stamp.?;
+    try testing.expectEqualStrings("bin", stamp.source.binary);
+    try testing.expectEqualStrings("bin.stamp.json", stamp.out);
+    try testing.expectEqualStrings("zig 0.17.0 Debug", stamp.key);
+    try testing.expectEqual(1, stamp.also.len);
+    try testing.expectEqualStrings("..", stamp.source.root.?);
+    try testing.expectEqualStrings("c", stamp.source.cache_dir.?);
+    try testing.expectEqualStrings("apps/editor", stamp.source.build_root.?);
+
+    // A stamp's options without a stamp to write would be dropped silently.
+    try expectUsage(a, &.{ "run", "bin", "--key", "k" }, "--key is for a stamp: give `run` a --stamp FILE to write");
+    try expectUsage(a, &.{ "run", "bin", "--root=.", "--also", "x" }, "--root is for a stamp: give `run` a --stamp FILE to write");
+    // `list` runs nothing, so there is nothing for it to stamp.
+    try expectUsage(a, &.{ "list", "bin", "--stamp", "s.json" }, "unknown option `--stamp`; try `zest help`");
+    try testing.expectEqualStrings("r.xml", (try parseForTest(a, &.{ "list", "bin", "--junit", "r.xml" })).list.junit.?);
 }
 
 test "inputs takes a binary and where its record is" {

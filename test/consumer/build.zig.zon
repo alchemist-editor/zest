@@ -1,0 +1,10 @@
+.{
+    .name = .consumer,
+    .version = "0.0.0",
+    .fingerprint = 0x705b372709c52c9b,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .zest = .{ .path = "../.." },
+    },
+    .paths = .{""},
+}
