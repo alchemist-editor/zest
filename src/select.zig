@@ -60,6 +60,9 @@ const Input = struct {
     /// In a recorded directory, a link that does not lead to a file: to a
     /// directory, or nowhere.
     link: bool = false,
+    /// A manifest that is surely this binary's names the file. One only a
+    /// guessed manifest names may belong to an older build of an object.
+    sure: bool = true,
 };
 
 /// A manifest to read, and whether it is surely of this binary's build. One
@@ -239,6 +242,7 @@ fn collect(env: Env, source: cli.Source) !?Inputs {
             const slot = try files.getOrPut(arena, absolute);
             if (slot.found_existing) {
                 if (slot.value_ptr.digest == null) slot.value_ptr.digest = built_from;
+                if (pending.exact) slot.value_ptr.sure = true;
                 continue;
             }
             if (entry.prefix == .working_dir) try relative_to_build_root.append(arena, absolute);
@@ -259,6 +263,7 @@ fn collect(env: Env, source: cli.Source) !?Inputs {
                 .absolute = absolute,
                 .inside = name_in_stamp.inside,
                 .digest = built_from,
+                .sure = pending.exact,
             };
         }
     }
@@ -278,7 +283,15 @@ fn collect(env: Env, source: cli.Source) !?Inputs {
         }
     }
 
-    const sorted = try arena.dupe(Input, files.values());
+    // A cache that outlives a header still has the object manifests of the
+    // builds that read it. A file that is gone, and that only such a manifest
+    // names, is not one of this binary's.
+    var kept: std.ArrayList(Input) = .empty;
+    for (files.values()) |file| {
+        if (!file.sure) Io.Dir.cwd().access(io, file.absolute, .{}) catch continue;
+        try kept.append(arena, file);
+    }
+    const sorted = kept.items;
     std.mem.sortUnstable(Input, sorted, {}, struct {
         fn lessThan(_: void, a: Input, b: Input) bool {
             if (a.inside != b.inside) return a.inside;
@@ -342,7 +355,7 @@ const Index = struct {
     /// is to hash each manifest and see.
     outputs: std.AutoHashMapUnmanaged(manifest.Digest, manifest.Digest) = .empty,
     /// For a C source, by absolute path, the manifests of the objects made
-    /// from it: the ones that list it first. Zig compiles each C file to an
+    /// from it: the ones that list it first and no Zig file. Zig compiles each C file to an
     /// object with a manifest of its own, the source and then every header
     /// it included. A library's manifest repeats those headers only when
     /// the object was compiled in the same build, not when it came from the
@@ -387,6 +400,14 @@ fn readIndex(arena: Allocator, gpa: Allocator, io: Io, cache: Io.Dir, build_root
         var entries: manifest.Iterator = .{ .bytes = bytes };
         const first = (entries.next() catch continue) orelse continue;
         if (first.is_directory or !isObjectSource(first.path)) continue;
+        // A program that compiles C beside its Zig lists the C sources
+        // first too. In a cache several build roots share, that is every
+        // program built from the source, each with files of its own, named
+        // from where its own build ran.
+        const a_program = while (entries.next() catch null) |later| {
+            if (!later.is_directory and std.ascii.eqlIgnoreCase(std.fs.path.extension(later.path), ".zig")) break true;
+        } else false;
+        if (a_program) continue;
         const absolute = switch (first.prefix) {
             .absolute => try arena.dupe(u8, first.path),
             .working_dir => try std.fs.path.resolveAlloc(arena, &.{ build_root, first.path }),
@@ -1023,6 +1044,8 @@ test "a C source compiled two ways gives every header, and vouches for none it c
         .{ .path = try project.native("c/add.c"), .contents = "#include \"add.h\"" },
         .{ .path = try project.native("c/add.h"), .contents = "int add(int, int);" },
         .{ .path = try project.native("c/fast.h"), .contents = "#define FAST 0" },
+        // Deleted since that build: no file of this binary's.
+        .{ .path = try project.native("c/gone.h"), .contents = "#define GONE 1" },
     });
     try project.write("app/.zig-cache/h/000000000000000000000000000000ee", other);
 
@@ -1046,6 +1069,45 @@ test "a C source compiled two ways gives every header, and vouches for none it c
     try testing.expectEqual(Outcome.failed, try record(project.env(), options));
     try testing.expect(std.mem.find(u8, project.err.written(), "zest: 1 of the 6 files ") != null);
     try testing.expect(std.mem.find(u8, project.err.written(), "such as app/c/add.c.") != null);
+}
+
+test "another program compiled from the same C source, in a cache two build roots share, is not one of its objects" {
+    const project: *TestProject = try .init();
+    defer project.deinit();
+    const arena = project.arena.allocator();
+    const options: cli.Stamp = .{
+        .source = try project.source("app/zig-out/bin/my-tests"),
+        .out = try project.absolute("my-tests.stamp.json"),
+    };
+
+    // A test binary built in another directory into the same cache: its
+    // manifest starts with the C source, as an object's does, and goes on
+    // with its own files, relative to where that build ran.
+    const theirs = try manifest.renderForTest(arena, &.{
+        .{ .prefix = .absolute, .path = try project.absolute("app/c/add.c"), .contents = "#include \"add.h\"" },
+        .{ .path = try project.native("src/theirs.zig"), .contents = "// in another build root" },
+        .{ .path = try project.native("src/note.txt"), .contents = "theirs, not this one" },
+        .{ .prefix = .zig_lib, .path = "std/std.zig" },
+    });
+    try project.write("app/.zig-cache/h/000000000000000000000000000000ff", theirs);
+
+    try testing.expectEqual(Outcome.ok, try inputs(project.env(), try project.source("app/zig-out/bin/my-tests")));
+    try testing.expectEqualStrings(
+        \\app/c/add.c
+        \\app/c/add.h
+        \\app/src/note.txt
+        \\app/src/root.zig
+        \\shared/lib.zig
+        \\
+    , project.out.written());
+    try testing.expectEqual(Outcome.ok, try record(project.env(), options));
+    try testing.expect(std.mem.find(u8, project.out.written(), " records the 6 files behind ") != null);
+
+    // The one object manifest of `add.c` is still this build's alone, so it
+    // still vouches for the header.
+    try project.write("app/c/add.h", "long add(long a, long b);");
+    try testing.expectEqual(Outcome.failed, try record(project.env(), options));
+    try testing.expect(std.mem.find(u8, project.err.written(), "such as app/c/add.h.") != null);
 }
 
 test "a link in a recorded directory is recorded: a file's contents through it, else where it points" {
