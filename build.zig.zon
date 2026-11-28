@@ -1,0 +1,14 @@
+.{
+    .name = .zest,
+    .version = "0.1.0",
+    .fingerprint = 0x38a0093f5091b36e,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "test",
+        "README.md",
+    },
+}
