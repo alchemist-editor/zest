@@ -9,6 +9,9 @@ pub const usage =
     \\Usage:
     \\  zest run [options] TEST_BINARY [-- arguments for the test binary]
     \\  zest list [options] TEST_BINARY [-- arguments for the test binary]
+    \\  zest inputs [options] TEST_BINARY
+    \\  zest stamp [options] TEST_BINARY --out FILE
+    \\  zest fresh [options] STAMP
     \\  zest help | version
     \\
     \\TEST_BINARY is a test executable Zig built, such as the output of
@@ -36,6 +39,27 @@ pub const usage =
     \\  --slowest N       List the N slowest tests at the end. Default 10.
     \\  --report FILE     Write every result to FILE as JSON.
     \\
+    \\Whether a binary has to run again:
+    \\  inputs            Print the files TEST_BINARY was built from, as Zig's
+    \\                    cache recorded them.
+    \\  stamp             After its tests passed, write those files and a
+    \\                    digest of each to --out FILE.
+    \\  fresh             Exit 0 while every file STAMP names is as it was:
+    \\                    nothing to build or run. Exit 1 when one changed or
+    \\                    there is no stamp.
+    \\  --cache-dir DIR   (inputs, stamp) The Zig cache TEST_BINARY was built
+    \\                    in, for a copy outside it. Default: the nearest
+    \\                    .zig-cache above the binary.
+    \\  --build-root DIR  (inputs, stamp) Where the build ran. Default: the
+    \\                    directory a .zig-cache is in, else the current one.
+    \\  --root DIR        The directory paths are relative to. Default: the
+    \\                    current directory.
+    \\  --also PATH       (stamp) Record PATH too: a file, or every file in a
+    \\                    directory, that the tests read. Repeat for more.
+    \\  --key TEXT        (stamp, fresh) What else the result depends on, such
+    \\                    as the compiler and the build's options. A stamp
+    \\                    written under another key is stale.
+    \\
     \\Exit status: 0 when every test passed or skipped, 1 when one failed,
     \\crashed, timed out or could not run, 2 when zest itself could not run.
     \\
@@ -46,8 +70,12 @@ pub const Command = union(enum) {
     version,
     list: Options,
     run: Options,
+    inputs: Source,
+    stamp: Stamp,
+    fresh: Fresh,
 };
 
+/// What `run` and `list` take.
 pub const Options = struct {
     binary: []const u8 = "",
     binary_args: []const []const u8 = &.{},
@@ -65,6 +93,28 @@ pub const Options = struct {
     report: ?[]const u8 = null,
 };
 
+/// A test binary and where to find what it was built from: what `inputs`
+/// takes, and part of what `stamp` does.
+pub const Source = struct {
+    binary: []const u8 = "",
+    cache_dir: ?[]const u8 = null,
+    build_root: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const Stamp = struct {
+    source: Source = .{},
+    out: []const u8 = "",
+    key: []const u8 = "",
+    also: []const []const u8 = &.{},
+};
+
+pub const Fresh = struct {
+    stamp: []const u8 = "",
+    key: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
 pub const Error = error{Usage} || Allocator.Error;
 
 /// `args` are the arguments after the program's name. On `error.Usage`,
@@ -74,89 +124,208 @@ pub fn parse(arena: Allocator, args: []const []const u8, diagnostic: *[]const u8
     const command = args[0];
     if (isAny(command, &.{ "help", "--help", "-h" })) return .help;
     if (isAny(command, &.{ "version", "--version" })) return .version;
-    const is_run = std.mem.eql(u8, command, "run");
-    if (!is_run and !std.mem.eql(u8, command, "list")) {
+
+    var cursor: Cursor = .{ .arena = arena, .args = args[1..], .diagnostic = diagnostic };
+    const parsed: ?Command = if (std.mem.eql(u8, command, "run"))
+        if (try parseRun(&cursor)) |options| .{ .run = options } else null
+    else if (std.mem.eql(u8, command, "list"))
+        if (try parseRun(&cursor)) |options| .{ .list = options } else null
+    else if (std.mem.eql(u8, command, "inputs"))
+        if (try parseStamp(&cursor, .inputs)) |stamp| .{ .inputs = stamp.source } else null
+    else if (std.mem.eql(u8, command, "stamp"))
+        if (try parseStamp(&cursor, .stamp)) |stamp| .{ .stamp = stamp } else null
+    else if (std.mem.eql(u8, command, "fresh"))
+        if (try parseFresh(&cursor)) |fresh| .{ .fresh = fresh } else null
+    else
         return fail(arena, diagnostic, "unknown command `{s}`; try `zest help`", .{command});
+    // Null: `--help` among a command's arguments.
+    return parsed orelse .help;
+}
+
+/// Walks a command's arguments. `--name value` and `--name=value` both work.
+const Cursor = struct {
+    arena: Allocator,
+    args: []const []const u8,
+    position: usize = 0,
+    diagnostic: *[]const u8,
+
+    const Item = union(enum) {
+        positional: []const u8,
+        option: Option,
+        /// Everything after a `--`.
+        rest: []const []const u8,
+        help,
+    };
+
+    const Option = struct {
+        name: []const u8,
+        inline_value: ?[]const u8,
+
+        fn is(option: Option, name: []const u8) bool {
+            return std.mem.eql(u8, option.name, name);
+        }
+    };
+
+    fn next(cursor: *Cursor) ?Item {
+        if (cursor.position == cursor.args.len) return null;
+        const arg = cursor.args[cursor.position];
+        cursor.position += 1;
+        if (std.mem.eql(u8, arg, "--")) {
+            defer cursor.position = cursor.args.len;
+            return .{ .rest = cursor.args[cursor.position..] };
+        }
+        if (!std.mem.startsWith(u8, arg, "-")) return .{ .positional = arg };
+        if (isAny(arg, &.{ "--help", "-h" })) return .help;
+        const equals = std.mem.indexOfScalar(u8, arg, '=');
+        return .{ .option = .{
+            .name = if (equals) |at| arg[0..at] else arg,
+            .inline_value = if (equals) |at| arg[at + 1 ..] else null,
+        } };
     }
 
+    /// The value of an option that takes one.
+    fn value(cursor: *Cursor, option: Option) Error![]const u8 {
+        if (option.inline_value) |inline_value| return inline_value;
+        if (cursor.position == cursor.args.len) return cursor.fail("{s} needs a value", .{option.name});
+        cursor.position += 1;
+        return cursor.args[cursor.position - 1];
+    }
+
+    /// An option that takes no value was given none.
+    fn flag(cursor: *Cursor, option: Option) Error!void {
+        if (option.inline_value != null) return cursor.fail("{s} takes no value", .{option.name});
+    }
+
+    fn unknown(cursor: *Cursor, option: Option) Error {
+        return cursor.fail("unknown option `{s}`; try `zest help`", .{option.name});
+    }
+
+    /// Sets the one positional argument a command takes.
+    fn only(cursor: *Cursor, slot: *?[]const u8, arg: []const u8, what: []const u8) Error!void {
+        if (slot.*) |first| return cursor.fail("more than one {s}: `{s}` and `{s}`", .{ what, first, arg });
+        slot.* = arg;
+    }
+
+    fn fail(cursor: *Cursor, comptime format: []const u8, args: anytype) Error {
+        return cli.fail(cursor.arena, cursor.diagnostic, format, args);
+    }
+};
+
+const cli = @This();
+
+fn parseRun(cursor: *Cursor) Error!?Options {
     var options: Options = .{};
     var filters: std.ArrayList([]const u8) = .empty;
     var only: std.ArrayList([]const u8) = .empty;
     var skip: std.ArrayList([]const u8) = .empty;
     var binary: ?[]const u8 = null;
 
-    var position: usize = 1;
-    while (position < args.len) {
-        const arg = args[position];
-        position += 1;
-
-        if (std.mem.eql(u8, arg, "--")) {
-            options.binary_args = args[position..];
-            break;
-        }
-        if (!std.mem.startsWith(u8, arg, "-")) {
-            if (binary != null) return fail(arena, diagnostic, "more than one test binary: `{s}` and `{s}`", .{ binary.?, arg });
-            binary = arg;
-            continue;
-        }
-        if (isAny(arg, &.{ "--help", "-h" })) return .help;
-
-        // `--name value` and `--name=value` both work.
-        const equals = std.mem.indexOfScalar(u8, arg, '=');
-        const name = if (equals) |at| arg[0..at] else arg;
-        var inline_value: ?[]const u8 = if (equals) |at| arg[at + 1 ..] else null;
-
-        if (std.mem.eql(u8, name, "--quiet")) {
-            options.quiet = true;
-        } else if (std.mem.eql(u8, name, "--show-output")) {
-            options.show_output = true;
-        } else if (isAny(name, &.{ "--filter", "--only", "--skip", "--shards", "--timings", "--timeout", "--seed", "--cwd", "--slowest", "--report" })) {
-            const value = inline_value orelse value: {
-                if (position == args.len) return fail(arena, diagnostic, "{s} needs a value", .{name});
-                position += 1;
-                break :value args[position - 1];
-            };
-            inline_value = null;
-
-            if (std.mem.eql(u8, name, "--filter")) {
-                try filters.append(arena, value);
-            } else if (std.mem.eql(u8, name, "--only")) {
-                try only.append(arena, value);
-            } else if (std.mem.eql(u8, name, "--skip")) {
-                try skip.append(arena, value);
-            } else if (std.mem.eql(u8, name, "--shards")) {
+    while (cursor.next()) |item| switch (item) {
+        .help => return null,
+        .rest => |rest| options.binary_args = rest,
+        .positional => |arg| try cursor.only(&binary, arg, "test binary"),
+        .option => |option| {
+            if (option.is("--quiet")) {
+                try cursor.flag(option);
+                options.quiet = true;
+            } else if (option.is("--show-output")) {
+                try cursor.flag(option);
+                options.show_output = true;
+            } else if (option.is("--filter")) {
+                try filters.append(cursor.arena, try cursor.value(option));
+            } else if (option.is("--only")) {
+                try only.append(cursor.arena, try cursor.value(option));
+            } else if (option.is("--skip")) {
+                try skip.append(cursor.arena, try cursor.value(option));
+            } else if (option.is("--shards")) {
+                const value = try cursor.value(option);
                 options.shards = if (std.mem.eql(u8, value, "auto")) .auto else .{
                     .count = positive(usize, value) orelse
-                        return fail(arena, diagnostic, "--shards takes a whole number above zero or `auto`, not `{s}`", .{value}),
+                        return cursor.fail("--shards takes a whole number above zero or `auto`, not `{s}`", .{value}),
                 };
-            } else if (std.mem.eql(u8, name, "--timings")) {
-                options.timings = value;
-            } else if (std.mem.eql(u8, name, "--timeout")) {
+            } else if (option.is("--timings")) {
+                options.timings = try cursor.value(option);
+            } else if (option.is("--timeout")) {
+                const value = try cursor.value(option);
                 options.timeout_ns = seconds(value) orelse
-                    return fail(arena, diagnostic, "--timeout takes seconds above zero, not `{s}`", .{value});
-            } else if (std.mem.eql(u8, name, "--seed")) {
+                    return cursor.fail("--timeout takes seconds above zero, not `{s}`", .{value});
+            } else if (option.is("--seed")) {
+                const value = try cursor.value(option);
                 options.seed = std.fmt.parseUnsigned(u32, value, 0) catch
-                    return fail(arena, diagnostic, "--seed takes a whole number up to 4294967295, not `{s}`", .{value});
-            } else if (std.mem.eql(u8, name, "--cwd")) {
-                options.cwd = value;
-            } else if (std.mem.eql(u8, name, "--slowest")) {
+                    return cursor.fail("--seed takes a whole number up to 4294967295, not `{s}`", .{value});
+            } else if (option.is("--cwd")) {
+                options.cwd = try cursor.value(option);
+            } else if (option.is("--slowest")) {
+                const value = try cursor.value(option);
                 options.slowest = std.fmt.parseUnsigned(usize, value, 10) catch
-                    return fail(arena, diagnostic, "--slowest takes a whole number, not `{s}`", .{value});
-            } else if (std.mem.eql(u8, name, "--report")) {
-                options.report = value;
-            } else unreachable;
-            continue;
-        } else {
-            return fail(arena, diagnostic, "unknown option `{s}`; try `zest help`", .{name});
-        }
-        if (inline_value != null) return fail(arena, diagnostic, "{s} takes no value", .{name});
-    }
+                    return cursor.fail("--slowest takes a whole number, not `{s}`", .{value});
+            } else if (option.is("--report")) {
+                options.report = try cursor.value(option);
+            } else return cursor.unknown(option);
+        },
+    };
 
-    options.binary = binary orelse return fail(arena, diagnostic, "no test binary; try `zest help`", .{});
-    options.filters = try filters.toOwnedSlice(arena);
-    options.only = try only.toOwnedSlice(arena);
-    options.skip = try skip.toOwnedSlice(arena);
-    return if (is_run) .{ .run = options } else .{ .list = options };
+    options.binary = binary orelse return cursor.fail("no test binary; try `zest help`", .{});
+    options.filters = try filters.toOwnedSlice(cursor.arena);
+    options.only = try only.toOwnedSlice(cursor.arena);
+    options.skip = try skip.toOwnedSlice(cursor.arena);
+    return options;
+}
+
+/// `inputs` takes the options of `stamp` that say where the binary's record
+/// is; `stamp` adds what to write and where.
+fn parseStamp(cursor: *Cursor, command: enum { inputs, stamp }) Error!?Stamp {
+    var stamp: Stamp = .{};
+    var also: std.ArrayList([]const u8) = .empty;
+    var binary: ?[]const u8 = null;
+    var out: ?[]const u8 = null;
+
+    while (cursor.next()) |item| switch (item) {
+        .help => return null,
+        .rest => return cursor.fail("`--` is for `run` and `list`: nothing here starts the test binary", .{}),
+        .positional => |arg| try cursor.only(&binary, arg, "test binary"),
+        .option => |option| {
+            if (option.is("--cache-dir")) {
+                stamp.source.cache_dir = try cursor.value(option);
+            } else if (option.is("--build-root")) {
+                stamp.source.build_root = try cursor.value(option);
+            } else if (option.is("--root")) {
+                stamp.source.root = try cursor.value(option);
+            } else if (command == .stamp and option.is("--out")) {
+                out = try cursor.value(option);
+            } else if (command == .stamp and option.is("--key")) {
+                stamp.key = try cursor.value(option);
+            } else if (command == .stamp and option.is("--also")) {
+                try also.append(cursor.arena, try cursor.value(option));
+            } else return cursor.unknown(option);
+        },
+    };
+
+    stamp.source.binary = binary orelse return cursor.fail("no test binary; try `zest help`", .{});
+    if (command == .stamp) stamp.out = out orelse return cursor.fail("stamp needs --out FILE, the stamp to write", .{});
+    stamp.also = try also.toOwnedSlice(cursor.arena);
+    return stamp;
+}
+
+fn parseFresh(cursor: *Cursor) Error!?Fresh {
+    var fresh: Fresh = .{};
+    var stamp: ?[]const u8 = null;
+
+    while (cursor.next()) |item| switch (item) {
+        .help => return null,
+        .rest => return cursor.fail("`--` is for `run` and `list`: nothing here starts the test binary", .{}),
+        .positional => |arg| try cursor.only(&stamp, arg, "stamp"),
+        .option => |option| {
+            if (option.is("--key")) {
+                fresh.key = try cursor.value(option);
+            } else if (option.is("--root")) {
+                fresh.root = try cursor.value(option);
+            } else return cursor.unknown(option);
+        },
+    };
+
+    fresh.stamp = stamp orelse return cursor.fail("no stamp; try `zest help`", .{});
+    return fresh;
 }
 
 fn fail(arena: Allocator, diagnostic: *[]const u8, comptime format: []const u8, args: anytype) Error {
@@ -275,4 +444,72 @@ test "what is wrong with the arguments is said plainly" {
     try expectUsage(a, &.{ "run", "a", "--timeout", "soon" }, "--timeout takes seconds above zero, not `soon`");
     try expectUsage(a, &.{ "run", "a", "--seed", "-3" }, "--seed takes a whole number up to 4294967295, not `-3`");
     try expectUsage(a, &.{ "run", "a", "--slowest", "x" }, "--slowest takes a whole number, not `x`");
+}
+
+test "inputs takes a binary and where its record is" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const bare = (try parseForTest(a, &.{ "inputs", "zig-out/bin/test" })).inputs;
+    try testing.expectEqualStrings("zig-out/bin/test", bare.binary);
+    try testing.expectEqual(null, bare.cache_dir);
+    try testing.expectEqual(null, bare.build_root);
+    try testing.expectEqual(null, bare.root);
+
+    const full = (try parseForTest(a, &.{ "inputs", "--cache-dir", "c", "bin", "--build-root=apps/editor", "--root", "." })).inputs;
+    try testing.expectEqualStrings("bin", full.binary);
+    try testing.expectEqualStrings("c", full.cache_dir.?);
+    try testing.expectEqualStrings("apps/editor", full.build_root.?);
+    try testing.expectEqualStrings(".", full.root.?);
+
+    try testing.expect(try parseForTest(a, &.{ "inputs", "bin", "-h" }) == .help);
+}
+
+test "stamp adds where to write, a key and more paths" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const stamp = (try parseForTest(arena.allocator(), &.{
+        "stamp",  "bin",       "--out=s.json", "--key",         "zig 0.17.0 Debug",
+        "--also", "test/data", "--also",       "build.zig.zon", "--root",
+        "..",
+    })).stamp;
+    try testing.expectEqualStrings("bin", stamp.source.binary);
+    try testing.expectEqualStrings("..", stamp.source.root.?);
+    try testing.expectEqualStrings("s.json", stamp.out);
+    try testing.expectEqualStrings("zig 0.17.0 Debug", stamp.key);
+    try testing.expectEqual(2, stamp.also.len);
+    try testing.expectEqualStrings("build.zig.zon", stamp.also[1]);
+}
+
+test "fresh takes a stamp, and a key and a root when given" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const bare = (try parseForTest(a, &.{ "fresh", "s.json" })).fresh;
+    try testing.expectEqualStrings("s.json", bare.stamp);
+    try testing.expectEqual(null, bare.key);
+    try testing.expectEqual(null, bare.root);
+
+    const full = (try parseForTest(a, &.{ "fresh", "--key=", "s.json", "--root", "repo" })).fresh;
+    try testing.expectEqualStrings("", full.key.?);
+    try testing.expectEqualStrings("repo", full.root.?);
+}
+
+test "inputs, stamp and fresh say what is wrong with their arguments" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectUsage(a, &.{"inputs"}, "no test binary; try `zest help`");
+    try expectUsage(a, &.{ "inputs", "a", "b" }, "more than one test binary: `a` and `b`");
+    try expectUsage(a, &.{ "inputs", "a", "--out", "s.json" }, "unknown option `--out`; try `zest help`");
+    try expectUsage(a, &.{ "inputs", "a", "--shards", "2" }, "unknown option `--shards`; try `zest help`");
+    try expectUsage(a, &.{ "inputs", "a", "--", "x" }, "`--` is for `run` and `list`: nothing here starts the test binary");
+    try expectUsage(a, &.{ "stamp", "a" }, "stamp needs --out FILE, the stamp to write");
+    try expectUsage(a, &.{ "stamp", "--out", "s.json" }, "no test binary; try `zest help`");
+    try expectUsage(a, &.{ "stamp", "a", "--out" }, "--out needs a value");
+    try expectUsage(a, &.{"fresh"}, "no stamp; try `zest help`");
+    try expectUsage(a, &.{ "fresh", "a.json", "b.json" }, "more than one stamp: `a.json` and `b.json`");
+    try expectUsage(a, &.{ "fresh", "a.json", "--also", "x" }, "unknown option `--also`; try `zest help`");
 }
