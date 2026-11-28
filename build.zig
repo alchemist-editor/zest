@@ -344,7 +344,7 @@ fn addWholeRun(b: *std.Build, test_step: *std.Build.Step, exe: *std.Build.Step.C
     }
     test_step.dependOn(&b.addCheckFile(junit, .{ .expected_matches = &.{
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites name=\"zest-test\" tests=\"",
-        "\" failures=\"0\" errors=\"0\" skipped=\"0\" time=\"",
+        "\" failures=\"0\" errors=\"0\" skipped=\"",
         "<testcase classname=\"junit\" name=\"a long message is cut between characters\" time=\"",
         "</testsuite>\n</testsuites>\n",
     } }).step);

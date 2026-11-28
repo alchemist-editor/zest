@@ -54,8 +54,33 @@ const Input = struct {
     absolute: []const u8,
     inside: bool,
     /// The digest of the contents the binary was built from. Null when the
-    /// manifest only holds the file's size and time.
+    /// manifest only holds the file's size and time, and when no manifest
+    /// that is surely this binary's names the file.
     digest: ?manifest.Digest,
+    /// In a recorded directory, a link that does not lead to a file: to a
+    /// directory, or nowhere.
+    link: bool = false,
+};
+
+/// A manifest to read, and whether it is surely of this binary's build. One
+/// reached by the digest of its output is. One reached as "an object of this
+/// C source" is not when the source has several: the cache keeps an object
+/// manifest for every way the source was ever compiled, and the others hold
+/// the header digests of older builds.
+const Pending = struct {
+    name: manifest.Digest,
+    exact: bool,
+
+    const Seen = std.AutoHashMapUnmanaged(manifest.Digest, bool);
+
+    /// Queues a manifest not read yet, or read as a guess and now surely
+    /// this build's.
+    fn add(arena: Allocator, seen: *Seen, queue: *std.ArrayList(Pending), name: manifest.Digest, exact: bool) !void {
+        const slot = try seen.getOrPut(arena, name);
+        if (slot.found_existing and (slot.value_ptr.* or !exact)) return;
+        slot.value_ptr.* = exact;
+        try queue.append(arena, .{ .name = name, .exact = exact });
+    }
 };
 
 const Inputs = struct {
@@ -162,12 +187,11 @@ fn collect(env: Env, source: cli.Source) !?Inputs {
     // Two outputs built from one file name it once each.
     var counted: std.StringHashMapUnmanaged(void) = .empty;
     var relative_to_build_root: std.ArrayList([]const u8) = .empty;
-    var seen: std.AutoHashMapUnmanaged(manifest.Digest, void) = .empty;
-    var queue: std.ArrayList(manifest.Digest) = .empty;
-    try queue.append(arena, first);
-    try seen.put(arena, first, {});
-    while (queue.pop()) |name| {
-        const sub_path = try std.fmt.allocPrint(arena, "h" ++ std.fs.path.sep_str ++ "{s}", .{&manifest.toHex(name)});
+    var seen: Pending.Seen = .empty;
+    var queue: std.ArrayList(Pending) = .empty;
+    try Pending.add(arena, &seen, &queue, first, true);
+    while (queue.pop()) |pending| {
+        const sub_path = try std.fmt.allocPrint(arena, "h" ++ std.fs.path.sep_str ++ "{s}", .{&manifest.toHex(pending.name)});
         const bytes = cache.readFileAlloc(io, sub_path, arena, .limited(file_limit)) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             else => {
@@ -185,7 +209,7 @@ fn collect(env: Env, source: cli.Source) !?Inputs {
                 .local_cache => absolute: {
                     if (manifest.cachedOutput(entry.path)) |made| {
                         if (index.outputs.get(made)) |made_by| {
-                            if (!(try seen.getOrPut(arena, made_by)).found_existing) try queue.append(arena, made_by);
+                            try Pending.add(arena, &seen, &queue, made_by, pending.exact);
                             continue;
                         }
                     }
@@ -209,12 +233,24 @@ fn collect(env: Env, source: cli.Source) !?Inputs {
                 if (!(try counted.getOrPut(arena, absolute)).found_existing) unchecked.directories += 1;
                 continue;
             }
+            // What this build read the file as: only a manifest that is
+            // surely this build's says.
+            const built_from: ?manifest.Digest = if (pending.exact and !entry.metadata_only) entry.digest else null;
             const slot = try files.getOrPut(arena, absolute);
-            if (slot.found_existing) continue;
+            if (slot.found_existing) {
+                if (slot.value_ptr.digest == null) slot.value_ptr.digest = built_from;
+                continue;
+            }
             if (entry.prefix == .working_dir) try relative_to_build_root.append(arena, absolute);
             if (index.objects.get(absolute)) |object_manifests| {
+                // Not counting what led here: a library whose first source
+                // this is looks like one of its objects.
+                var others: usize = 0;
                 for (object_manifests.items) |object_manifest| {
-                    if (!(try seen.getOrPut(arena, object_manifest)).found_existing) try queue.append(arena, object_manifest);
+                    if (!(seen.get(object_manifest) orelse false)) others += 1;
+                }
+                for (object_manifests.items) |object_manifest| {
+                    try Pending.add(arena, &seen, &queue, object_manifest, pending.exact and others == 1);
                 }
             }
             const name_in_stamp = try stamp.name(arena, root, absolute);
@@ -222,7 +258,7 @@ fn collect(env: Env, source: cli.Source) !?Inputs {
                 .path = name_in_stamp.path,
                 .absolute = absolute,
                 .inside = name_in_stamp.inside,
-                .digest = if (entry.metadata_only) null else entry.digest,
+                .digest = built_from,
             };
         }
     }
@@ -381,8 +417,25 @@ fn hashFile(io: Io, dir: Io.Dir, sub_path: []const u8) !manifest.Digest {
     return digest;
 }
 
-/// Every regular file under the directory at `absolute`, as a stamp under
-/// `root` names it, in no order.
+/// What a stamp holds for a path in a recorded directory: the digest of a
+/// file's contents, through a link to one, and for a link that leads to no
+/// file, the digest of where it points. A stamp does not follow a link to a
+/// directory, but it knows when one is added, removed or pointed elsewhere.
+fn hashEntry(io: Io, absolute: []const u8) !manifest.Digest {
+    return hashFile(io, .cwd(), absolute) catch |err| {
+        var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+        const len = Io.Dir.cwd().readLink(io, absolute, &buffer) catch return err;
+        var hasher = std.Build.Cache.hasher_init;
+        hasher.update("link to ");
+        hasher.update(buffer[0..len]);
+        var digest: manifest.Digest = undefined;
+        hasher.final(&digest);
+        return digest;
+    };
+}
+
+/// Every regular file and link under the directory at `absolute`, as a
+/// stamp under `root` names it, in no order.
 fn treeFiles(arena: Allocator, io: Io, root: []const u8, absolute: []const u8, found: *std.ArrayList(Input)) !void {
     var dir = try Io.Dir.cwd().openDir(io, absolute, .{ .iterate = true });
     defer dir.close(io);
@@ -399,6 +452,18 @@ fn treeFiles(arena: Allocator, io: Io, root: []const u8, absolute: []const u8, f
             const file_path = try std.fs.path.join(arena, &.{ absolute, entry.path });
             const name = try stamp.name(arena, root, file_path);
             try found.append(arena, .{ .path = name.path, .absolute = file_path, .inside = name.inside, .digest = null });
+        },
+        .sym_link => {
+            const file_path = try std.fs.path.join(arena, &.{ absolute, entry.path });
+            const name = try stamp.name(arena, root, file_path);
+            const to_a_file = if (Io.Dir.cwd().statFile(io, file_path, .{})) |stat| stat.kind == .file else |_| false;
+            try found.append(arena, .{
+                .path = name.path,
+                .absolute = file_path,
+                .inside = name.inside,
+                .digest = null,
+                .link = !to_a_file,
+            });
         },
         else => {},
     };
@@ -483,12 +548,18 @@ pub fn record(env: Env, options: cli.Stamp) !Outcome {
             try more.append(arena, .{ .path = name.path, .absolute = absolute, .inside = name.inside, .digest = null });
         }
     }
+    var links: usize = 0;
+    var a_link: []const u8 = "";
     for (more.items) |file| {
-        const digest = hashFile(io, .cwd(), file.absolute) catch |err| {
+        const digest = hashEntry(io, file.absolute) catch |err| {
             try env.fail("unable to read {s}: {t}", .{ file.absolute, err });
             return .failed;
         };
         try files.append(arena, .{ .path = file.path, .digest = try arena.dupe(u8, &manifest.toHex(digest)) });
+        if (file.link) {
+            if (links == 0) a_link = file.path;
+            links += 1;
+        }
     }
     std.mem.sortUnstable([]const u8, trees.items, {}, struct {
         fn lessThan(_: void, a: []const u8, b: []const u8) bool {
@@ -511,6 +582,12 @@ pub fn record(env: Env, options: cli.Stamp) !Outcome {
     };
     try env.out.print("zest: {s} records the {d} files behind {s}\n", .{ options.out, recorded.len, options.source.binary });
 
+    if (links > 0) {
+        try env.err.print(
+            "zest: note: {d} of them are links that lead to no file, such as {s}: recorded is where each points, not what is there. Give --also a directory behind a link to record its files\n",
+            .{ links, a_link },
+        );
+    }
     // An absolute path is only right on a machine that keeps the file there.
     const outside = outsideRoot(found.files);
     if (outside.len > 0) {
@@ -565,7 +642,7 @@ pub fn fresh(env: Env, options: cli.Fresh) !Outcome {
     var present: usize = 0;
     for (current, recorded.files) |*slot, file| {
         const absolute = try std.fs.path.resolveAlloc(arena, &.{ root, file.path });
-        if (hashFile(io, .cwd(), absolute)) |digest| {
+        if (hashEntry(io, absolute)) |digest| {
             slot.* = try arena.dupe(u8, &manifest.toHex(digest));
             present += 1;
         } else |_| slot.* = null;
@@ -889,6 +966,109 @@ test "stamp refuses a binary whose files changed after it was built" {
     missing_also.also = &.{try project.absolute("app/test/nothing")};
     try testing.expectEqual(Outcome.failed, try record(project.env(), missing_also));
     try testing.expectStringEndsWith(project.err.written(), "nothing: FileNotFound\n");
+}
+
+test "a C source compiled two ways gives every header, and vouches for none it cannot place" {
+    const project: *TestProject = try .init();
+    defer project.deinit();
+    const arena = project.arena.allocator();
+    const options: cli.Stamp = .{
+        .source = try project.source("app/zig-out/bin/my-tests"),
+        .out = try project.absolute("my-tests.stamp.json"),
+    };
+
+    // One object manifest for `add.c`: it is this build's, so a header
+    // edited since the build is caught.
+    try project.write("app/c/add.h", "long add(long a, long b);");
+    try testing.expectEqual(Outcome.failed, try record(project.env(), options));
+    try testing.expect(std.mem.find(u8, project.err.written(), "such as app/c/add.h.") != null);
+
+    // The cache also has the object of an older build with other flags,
+    // which read the header as it was then, and another header. Which of
+    // the two objects this binary links, the cache does not say.
+    try project.write("app/c/fast.h", "#define FAST 1");
+    const other = try manifest.renderForTest(arena, &.{
+        .{ .path = try project.native("c/add.c"), .contents = "#include \"add.h\"" },
+        .{ .path = try project.native("c/add.h"), .contents = "int add(int, int);" },
+        .{ .path = try project.native("c/fast.h"), .contents = "#define FAST 0" },
+    });
+    try project.write("app/.zig-cache/h/000000000000000000000000000000ee", other);
+
+    try testing.expectEqual(Outcome.ok, try inputs(project.env(), try project.source("app/zig-out/bin/my-tests")));
+    try testing.expectEqualStrings(
+        \\app/c/add.c
+        \\app/c/add.h
+        \\app/c/fast.h
+        \\app/src/note.txt
+        \\app/src/root.zig
+        \\shared/lib.zig
+        \\
+    , project.out.written());
+
+    // Neither header's old digest stands in the way of a stamp, and the
+    // source itself, which the library's own manifest names, is still held
+    // to what it was built from.
+    try testing.expectEqual(Outcome.ok, try record(project.env(), options));
+    try testing.expect(std.mem.find(u8, project.out.written(), " records the 7 files behind ") != null);
+    try project.write("app/c/add.c", "#include \"add.h\" // edited");
+    try testing.expectEqual(Outcome.failed, try record(project.env(), options));
+    try testing.expect(std.mem.find(u8, project.err.written(), "zest: 1 of the 6 files ") != null);
+    try testing.expect(std.mem.find(u8, project.err.written(), "such as app/c/add.c.") != null);
+}
+
+test "a link in a recorded directory is recorded: a file's contents through it, else where it points" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const project: *TestProject = try .init();
+    defer project.deinit();
+    const dir = project.tmp.dir;
+    const out = try project.absolute("my-tests.stamp.json");
+    const options: cli.Stamp = .{
+        .source = try project.source("app/zig-out/bin/my-tests"),
+        .out = out,
+        .also = &.{try project.absolute("app/test/data")},
+    };
+    const check: cli.Fresh = .{ .stamp = out, .root = project.path };
+
+    try project.write("app/fixtures/one.txt", "one");
+    try project.write("app/fixtures/two.txt", "two");
+    try dir.symLink(TestProject.io, "../../fixtures/one.txt", "app/test/data/one.txt", .{});
+    try dir.symLink(TestProject.io, "../../fixtures", "app/test/data/more", .{ .is_directory = true });
+    try dir.symLink(TestProject.io, "nowhere.txt", "app/test/data/lost.txt", .{});
+
+    try testing.expectEqual(Outcome.ok, try record(project.env(), options));
+    try testing.expect(std.mem.find(u8, project.out.written(), " records the 11 files behind ") != null);
+    try testing.expectStringStartsWith(project.err.written(), "zest: note: 2 of them are links that lead to no file, such as app/test/data/");
+    const written = try stamp.parse(project.arena.allocator(), try dir.readFileAlloc(
+        TestProject.io,
+        "my-tests.stamp.json",
+        project.arena.allocator(),
+        .unlimited,
+    ));
+    const one = for (written.files) |file| {
+        if (std.mem.eql(u8, file.path, "app/test/data/one.txt")) break file;
+    } else return error.TestExpectedLink;
+    try testing.expectEqualStrings(&manifest.toHex(manifest.contentDigest("one")), one.digest);
+    try testing.expectEqual(Outcome.ok, try fresh(project.env(), check));
+
+    // The file behind a link changes, a link is pointed elsewhere, one that
+    // led nowhere now leads to a file, and a new link appears. What is in a
+    // directory behind a link is not the stamp's to watch.
+    try project.write("app/fixtures/one.txt", "uno");
+    try project.write("app/fixtures/two.txt", "dos");
+    try dir.deleteFile(TestProject.io, "app/test/data/more");
+    try dir.symLink(TestProject.io, "../../src", "app/test/data/more", .{ .is_directory = true });
+    try project.write("app/test/data/nowhere.txt", "found");
+    try dir.symLink(TestProject.io, "a.txt", "app/test/data/again.txt", .{});
+    try testing.expectEqual(Outcome.stale, try fresh(project.env(), check));
+    try testing.expectStringEndsWith(project.out.written(),
+        \\
+        \\  added    app/test/data/again.txt
+        \\  changed  app/test/data/lost.txt
+        \\  changed  app/test/data/more
+        \\  added    app/test/data/nowhere.txt
+        \\  changed  app/test/data/one.txt
+        \\
+    );
 }
 
 test "fresh is stale without a stamp, and with a file that is not one" {
