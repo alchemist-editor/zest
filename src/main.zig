@@ -299,9 +299,10 @@ fn runTests(init: std.process.Init, env: select.Env, options: cli.Options) !Exit
     const passed = report.Counts.of(tests, results).ok();
     if (options.stamp) |stamp| {
         // A stamp says the binary's tests pass on the files it names. Only
-        // a run of all of them, all passing, has shown that.
+        // a run of all of them, all passing, has shown that, and a run with
+        // a failure has shown otherwise.
         if (!passed) {
-            try env.err.print("zest: note: {s} is not written: not every test passed\n", .{stamp.out});
+            try select.discard(env, stamp.out);
         } else if (tests.len != names.len) {
             try env.err.print("zest: note: {s} is not written: this run had {d} of the binary's {d} tests, and a stamp speaks for all of them\n", .{
                 stamp.out, tests.len, names.len,

@@ -51,7 +51,8 @@ pub const usage =
     \\                    there is no stamp.
     \\  --stamp FILE      (run) When every test of the binary ran and passed,
     \\                    write its stamp to FILE, as `zest stamp --out FILE`
-    \\                    would. Takes the options of stamp below.
+    \\                    would. When one did not pass, remove the stamp
+    \\                    there. Takes the options of stamp below.
     \\  --cache-dir DIR   (inputs, stamp) The Zig cache TEST_BINARY was built
     \\                    in, for a copy outside it. Default: the nearest
     \\                    .zig-cache above the binary.

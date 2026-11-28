@@ -613,6 +613,31 @@ pub fn writeFile(io: Io, path: []const u8, data: []const u8) !void {
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
 }
 
+/// After a run that was to write a stamp at `path` and had a test that did
+/// not pass: a stamp already there says the binary's tests pass, which is no
+/// longer the last word on it, so it goes. Only a file that is a stamp is
+/// removed, whatever path was given.
+pub fn discard(env: Env, path: []const u8) !void {
+    const text = Io.Dir.cwd().readFileAlloc(env.io, path, env.arena, .limited(file_limit)) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        else => "",
+    };
+    const was_a_stamp = if (stamp.parse(env.arena, text)) |_| true else |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.NotAStamp => false,
+    };
+    if (was_a_stamp) {
+        if (Io.Dir.cwd().deleteFile(env.io, path)) |_| {
+            try env.err.print("zest: note: {s} is removed: not every test passed, and it said they do\n", .{path});
+            return;
+        } else |err| {
+            try env.fail("unable to remove {s}, which says every test passes: {t}", .{ path, err });
+            return;
+        }
+    }
+    try env.err.print("zest: note: {s} is not written: not every test passed\n", .{path});
+}
+
 pub fn fresh(env: Env, options: cli.Fresh) !Outcome {
     const arena = env.arena;
     const io = env.io;
@@ -1078,6 +1103,32 @@ test "a link in a recorded directory is recorded: a file's contents through it, 
         \\  changed  app/test/data/one.txt
         \\
     );
+}
+
+test "a failed run takes the stamp that was there with it, and nothing that is not a stamp" {
+    const project: *TestProject = try .init();
+    defer project.deinit();
+    const out = try project.absolute("my-tests.stamp.json");
+    const check: cli.Fresh = .{ .stamp = out, .root = project.path };
+
+    // Nothing there: nothing to remove.
+    try discard(project.env(), out);
+    try testing.expectStringEndsWith(project.err.written(), "my-tests.stamp.json is not written: not every test passed\n");
+
+    try testing.expectEqual(Outcome.ok, try record(project.env(), .{
+        .source = try project.source("app/zig-out/bin/my-tests"),
+        .out = out,
+    }));
+    try testing.expectEqual(Outcome.ok, try fresh(project.env(), check));
+    try discard(project.env(), out);
+    try testing.expectStringEndsWith(project.err.written(), "my-tests.stamp.json is removed: not every test passed, and it said they do\n");
+    try testing.expectEqual(Outcome.stale, try fresh(project.env(), check));
+    try testing.expectStringStartsWith(project.out.written(), "zest: stale: there is no stamp at ");
+
+    // A path given by mistake is not a stamp, and stays.
+    try discard(project.env(), try project.absolute("app/build.zig"));
+    try testing.expectStringEndsWith(project.err.written(), "build.zig is not written: not every test passed\n");
+    try project.tmp.dir.access(TestProject.io, "app/build.zig", .{});
 }
 
 test "fresh is stale without a stamp, and with a file that is not one" {

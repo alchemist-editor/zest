@@ -174,8 +174,10 @@ fi
 ```
 
 `zest run --stamp` writes the stamp when the run had every test of the
-binary and all of them passed or skipped. A run that failed, or one that
-`--filter`, `--only` or `--skip` narrowed, writes none and says so. `zest
+binary and all of them passed or skipped. A run that `--filter`, `--only` or
+`--skip` narrowed writes none and says so. A run with a failure writes none
+and removes the stamp that was there: the binary's last result is what
+`fresh` should go by, even when no file changed. `zest
 stamp BINARY --out FILE` writes the same file on its own, for a binary whose
 tests something else ran.
 
