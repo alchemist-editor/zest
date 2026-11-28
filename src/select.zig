@@ -73,16 +73,26 @@ const Input = struct {
 const Pending = struct {
     name: manifest.Digest,
     exact: bool,
+    /// For a guess: which source's objects it is one of, an index into the
+    /// sizes of those groups. A file every object of a source names is an
+    /// input of the one that was linked, whichever that is.
+    group: ?u32 = null,
 
     const Seen = std.AutoHashMapUnmanaged(manifest.Digest, bool);
 
     /// Queues a manifest not read yet, or read as a guess and now surely
     /// this build's.
     fn add(arena: Allocator, seen: *Seen, queue: *std.ArrayList(Pending), name: manifest.Digest, exact: bool) !void {
+        _ = try addIn(arena, seen, queue, name, exact, null);
+    }
+
+    /// Whether it was queued.
+    fn addIn(arena: Allocator, seen: *Seen, queue: *std.ArrayList(Pending), name: manifest.Digest, exact: bool, group: ?u32) !bool {
         const slot = try seen.getOrPut(arena, name);
-        if (slot.found_existing and (slot.value_ptr.* or !exact)) return;
+        if (slot.found_existing and (slot.value_ptr.* or !exact)) return false;
         slot.value_ptr.* = exact;
-        try queue.append(arena, .{ .name = name, .exact = exact });
+        try queue.append(arena, .{ .name = name, .exact = exact, .group = if (exact) null else group });
+        return true;
     }
 };
 
@@ -192,6 +202,10 @@ fn collect(env: Env, source: cli.Source) !?Inputs {
     var relative_to_build_root: std.ArrayList([]const u8) = .empty;
     var seen: Pending.Seen = .empty;
     var queue: std.ArrayList(Pending) = .empty;
+    // How many guessed object manifests each group has, and how many of a
+    // group's name each file.
+    var group_sizes: std.ArrayList(u32) = .empty;
+    var named_in_group: std.AutoHashMapUnmanaged(struct { file: u32, group: u32 }, u32) = .empty;
     try Pending.add(arena, &seen, &queue, first, true);
     while (queue.pop()) |pending| {
         const sub_path = try std.fmt.allocPrint(arena, "h" ++ std.fs.path.sep_str ++ "{s}", .{&manifest.toHex(pending.name)});
@@ -240,6 +254,11 @@ fn collect(env: Env, source: cli.Source) !?Inputs {
             // surely this build's says.
             const built_from: ?manifest.Digest = if (pending.exact and !entry.metadata_only) entry.digest else null;
             const slot = try files.getOrPut(arena, absolute);
+            if (pending.group) |group| {
+                const tally = try named_in_group.getOrPut(arena, .{ .file = @intCast(slot.index), .group = group });
+                if (!tally.found_existing) tally.value_ptr.* = 0;
+                tally.value_ptr.* += 1;
+            }
             if (slot.found_existing) {
                 if (slot.value_ptr.digest == null) slot.value_ptr.digest = built_from;
                 if (pending.exact) slot.value_ptr.sure = true;
@@ -253,9 +272,14 @@ fn collect(env: Env, source: cli.Source) !?Inputs {
                 for (object_manifests.items) |object_manifest| {
                     if (!(seen.get(object_manifest) orelse false)) others += 1;
                 }
+                // Several objects of a source this build surely compiled:
+                // one of them is this build's.
+                const group: ?u32 = if (pending.exact and others > 1) @intCast(group_sizes.items.len) else null;
+                var queued: u32 = 0;
                 for (object_manifests.items) |object_manifest| {
-                    try Pending.add(arena, &seen, &queue, object_manifest, pending.exact and others == 1);
+                    if (try Pending.addIn(arena, &seen, &queue, object_manifest, pending.exact and others == 1, group)) queued += 1;
                 }
+                if (group != null) try group_sizes.append(arena, queued);
             }
             const name_in_stamp = try stamp.name(arena, root, absolute);
             slot.value_ptr.* = .{
@@ -284,8 +308,13 @@ fn collect(env: Env, source: cli.Source) !?Inputs {
     }
 
     // A cache that outlives a header still has the object manifests of the
-    // builds that read it. A file that is gone, and that only such a manifest
-    // names, is not one of this binary's.
+    // builds that read it. A file that is gone, and that only some of a
+    // source's object manifests name, is not one of this binary's. One that
+    // all of them name is, and its absence is for the caller to see.
+    var tallies = named_in_group.iterator();
+    while (tallies.next()) |tally| {
+        if (tally.value_ptr.* == group_sizes.items[tally.key_ptr.group]) files.values()[tally.key_ptr.file].sure = true;
+    }
     var kept: std.ArrayList(Input) = .empty;
     for (files.values()) |file| {
         if (!file.sure) Io.Dir.cwd().access(io, file.absolute, .{}) catch continue;
@@ -1069,6 +1098,18 @@ test "a C source compiled two ways gives every header, and vouches for none it c
     try testing.expectEqual(Outcome.failed, try record(project.env(), options));
     try testing.expect(std.mem.find(u8, project.err.written(), "zest: 1 of the 6 files ") != null);
     try testing.expect(std.mem.find(u8, project.err.written(), "such as app/c/add.c.") != null);
+
+    // A header both objects read is an input of whichever one was linked:
+    // gone, it stands in the way of a stamp. One only the older build read
+    // may go.
+    try project.write("app/c/add.c", "#include \"add.h\"");
+    try project.tmp.dir.deleteFile(TestProject.io, "app/c/fast.h");
+    try testing.expectEqual(Outcome.ok, try record(project.env(), options));
+    try testing.expect(std.mem.find(u8, project.out.written(), " records the 6 files behind ") != null);
+    try project.tmp.dir.deleteFile(TestProject.io, "app/c/add.h");
+    try testing.expectEqual(Outcome.failed, try record(project.env(), options));
+    try testing.expect(std.mem.find(u8, project.err.written(), "zest: 1 of the 5 files ") != null);
+    try testing.expect(std.mem.find(u8, project.err.written(), "such as app/c/add.h.") != null);
 }
 
 test "another program compiled from the same C source, in a cache two build roots share, is not one of its objects" {
