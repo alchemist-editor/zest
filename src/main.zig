@@ -1,0 +1,292 @@
+//! zest: runs the tests in a Zig test binary, chosen by name, spread over
+//! shards and timed one by one.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const cli = @import("cli.zig");
+const plan = @import("plan.zig");
+const report = @import("report.zig");
+const run = @import("run.zig");
+const timings = @import("timings.zig");
+
+pub const version = @import("build_options").version;
+
+/// The largest list, timings or results file read.
+const file_limit = 256 * 1024 * 1024;
+
+const Exit = enum(u8) {
+    ok = 0,
+    tests_failed = 1,
+    could_not_run = 2,
+};
+
+pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const io = init.io;
+
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
+    const stdout = &stdout_writer.interface;
+
+    const args = try init.minimal.args.toSlice(arena);
+    var diagnostic: []const u8 = "";
+    const command = cli.parse(arena, @ptrCast(args[@min(1, args.len)..]), &diagnostic) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.Usage => {
+            std.debug.print("zest: {s}\n", .{diagnostic});
+            std.process.exit(@backingInt(Exit.could_not_run));
+        },
+    };
+
+    const exit: Exit = switch (command) {
+        .help => exit: {
+            try stdout.writeAll(cli.usage);
+            break :exit .ok;
+        },
+        .version => exit: {
+            try stdout.print("zest {s} (built with Zig {s})\n", .{ version, builtin.zig_version_string });
+            break :exit .ok;
+        },
+        .list => |options| try listTests(init, stdout, options),
+        .run => |options| try runTests(init, stdout, options),
+    };
+    try stdout.flush();
+    std.process.exit(@backingInt(exit));
+}
+
+/// The tests a command works on: what the binary has, and which of them the
+/// options choose.
+const Chosen = struct {
+    launch: run.Launch,
+    listing: run.Listing,
+    /// Indexes into `listing.names`, in order.
+    tests: []const u32,
+};
+
+fn choose(init: std.process.Init, options: cli.Options) !?Chosen {
+    const arena = init.arena.allocator();
+    const io = init.io;
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.append(arena, options.binary);
+    try argv.appendSlice(arena, options.binary_args);
+    try argv.append(arena, "--listen=-");
+    try argv.append(arena, try std.fmt.allocPrint(arena, "--seed={d}", .{options.seed}));
+    const launch: run.Launch = .{ .argv = argv.items, .cwd = options.cwd };
+
+    var diagnostic: []const u8 = "";
+    const listing = run.list(arena, init.gpa, io, launch, &diagnostic) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.ListFailed => {
+            std.debug.print("zest: {s}\n", .{diagnostic});
+            return null;
+        },
+    };
+    if (!sameRelease(listing.zig_version, builtin.zig_version_string)) {
+        std.debug.print(
+            "zest: warning: {s} was built with Zig {s} and this zest with Zig {s}; the test protocol may differ\n",
+            .{ options.binary, listing.zig_version, builtin.zig_version_string },
+        );
+    }
+
+    const only = try readNames(arena, io, options.only, "--only", listing.names) orelse return null;
+    const skip = try readNames(arena, io, options.skip, "--skip", listing.names) orelse return null;
+    const tests = try plan.choose(arena, listing.names, .{
+        .filters = options.filters,
+        .only = if (options.only.len > 0) &only else null,
+        .skip = if (options.skip.len > 0) &skip else null,
+    });
+    return .{ .launch = launch, .listing = listing, .tests = tests };
+}
+
+/// Whether two Zig version strings are the same major.minor.
+fn sameRelease(a: []const u8, b: []const u8) bool {
+    const va = std.SemanticVersion.parse(a) catch return false;
+    const vb = std.SemanticVersion.parse(b) catch return false;
+    return va.major == vb.major and va.minor == vb.minor;
+}
+
+/// The names in every file of `paths`. Null after saying why a file could
+/// not be read. A name no test has is warned about: a list written for
+/// another build of the binary otherwise changes nothing, silently.
+fn readNames(arena: Allocator, io: Io, paths: []const []const u8, option: []const u8, names: []const []const u8) !?plan.NameSet {
+    var all: plan.NameSet = .empty;
+    for (paths) |path| {
+        const text = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(file_limit)) catch |err| {
+            std.debug.print("zest: unable to read {s} {s}: {t}\n", .{ option, path, err });
+            return null;
+        };
+        const set = try plan.parseNames(arena, text);
+        var it = set.keyIterator();
+        while (it.next()) |name| try all.put(arena, name.*, {});
+
+        const missing = try plan.unknown(arena, names, &set);
+        if (missing.len > 0) {
+            std.debug.print("zest: warning: {d} of the {d} names in {s} {s} match no test, such as `{s}`\n", .{
+                missing.len, set.count(), option, path, missing[0],
+            });
+        }
+    }
+    return all;
+}
+
+fn listTests(init: std.process.Init, stdout: *Io.Writer, options: cli.Options) !Exit {
+    const chosen = try choose(init, options) orelse return .could_not_run;
+    for (chosen.tests) |index| try stdout.print("{s}\n", .{chosen.listing.names[index]});
+    return .ok;
+}
+
+/// Prints each result as its shard reports it. Shards run at once, so the
+/// writer is behind a lock.
+const Printer = struct {
+    io: Io,
+    mutex: Io.Mutex = .init,
+    stdout: *Io.Writer,
+    names: []const []const u8,
+    shard_count: usize,
+    quiet: bool,
+
+    fn print(context: *anyopaque, index: u32, result: *const run.Result) void {
+        const printer: *Printer = @ptrCast(@alignCast(context));
+        if (printer.quiet and !result.status.failed()) return;
+        printer.mutex.lockUncancelable(printer.io);
+        defer printer.mutex.unlock(printer.io);
+        report.writeResult(printer.stdout, printer.names[index], result, printer.shard_count) catch {};
+        printer.stdout.flush() catch {};
+    }
+};
+
+fn runTests(init: std.process.Init, stdout: *Io.Writer, options: cli.Options) !Exit {
+    const arena = init.arena.allocator();
+    const io = init.io;
+
+    const chosen = try choose(init, options) orelse return .could_not_run;
+    const names = chosen.listing.names;
+    const tests = chosen.tests;
+
+    var old_timings: ?plan.Timings = null;
+    if (options.timings) |path| {
+        if (Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(file_limit))) |text| {
+            old_timings = timings.parse(arena, text) catch |err| switch (err) {
+                error.OutOfMemory => |e| return e,
+                else => none: {
+                    std.debug.print("zest: warning: {s} is not a timings file ({t}); balancing without it\n", .{ path, err });
+                    break :none null;
+                },
+            };
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => {
+                std.debug.print("zest: unable to read --timings {s}: {t}\n", .{ path, err });
+                return .could_not_run;
+            },
+        }
+    }
+
+    const cpu_count = std.Thread.getCpuCount() catch 1;
+    const shard_count = plan.shardCount(options.shards, cpu_count, tests.len);
+    const lists = try plan.partition(arena, names, tests, shard_count, if (old_timings) |*t| t else null);
+
+    try stdout.print("zest: {d} of {d} tests in {s} (Zig {s})", .{ tests.len, names.len, options.binary, chosen.listing.zig_version });
+    if (shard_count > 1) try stdout.print(", {d} shards", .{shard_count});
+    try stdout.writeAll("\n");
+    try stdout.flush();
+
+    const results = try arena.alloc(run.Result, names.len);
+    @memset(results, .{});
+
+    var printer: Printer = .{
+        .io = io,
+        .stdout = stdout,
+        .names = names,
+        .shard_count = shard_count,
+        .quiet = options.quiet,
+    };
+    const the_run: run.Run = .{
+        .arena = arena,
+        .gpa = init.gpa,
+        .io = io,
+        .launch = chosen.launch,
+        .names = names,
+        .results = results,
+        .timeout_ns = options.timeout_ns,
+        .keep_output = options.show_output,
+        .reporter = .{ .context = &printer, .report = Printer.print },
+    };
+
+    const started: Io.Clock.Timestamp = .now(io, .awake);
+    var group: Io.Group = .init;
+    for (lists, 0..) |list, shard| {
+        if (list.len == 0) continue;
+        // Without a way to run shards at once, they run one after another.
+        group.concurrent(io, run.Run.shard, .{ &the_run, @as(u32, @intCast(shard)), list }) catch
+            the_run.shard(@intCast(shard), list);
+    }
+    group.await(io) catch {};
+    const wall_nanoseconds: u64 = @intCast(@max(0, started.untilNow(io).raw.nanoseconds));
+
+    try report.writeSummary(arena, stdout, .{
+        .names = names,
+        .chosen = tests,
+        .results = results,
+        .shard_count = shard_count,
+        .wall_nanoseconds = wall_nanoseconds,
+        .slowest = options.slowest,
+    });
+    try stdout.flush();
+
+    var wrote_files = true;
+    if (options.timings) |path| {
+        const measured = try arena.alloc(?f64, names.len);
+        for (measured, results) |*slot, result| slot.* = switch (result.status) {
+            .pass, .fail, .skip => result.milliseconds(),
+            // No answer: the time says nothing about the test.
+            .crash, .timeout, .not_run => null,
+        };
+        const text = try timings.render(arena, names, measured, if (old_timings) |*t| t else null);
+        wrote_files = writeFile(io, path, text) and wrote_files;
+    }
+    if (options.report) |path| {
+        var out: Io.Writer.Allocating = .init(arena);
+        report.writeJson(&out.writer, .{
+            .zest_version = version,
+            .zig_version = chosen.listing.zig_version,
+            .binary = options.binary,
+            .names = names,
+            .chosen = tests,
+            .results = results,
+            .shard_count = shard_count,
+            .wall_nanoseconds = wall_nanoseconds,
+        }) catch return error.OutOfMemory;
+        wrote_files = writeFile(io, path, out.written()) and wrote_files;
+    }
+
+    if (!report.Counts.of(tests, results).ok()) return .tests_failed;
+    return if (wrote_files) .ok else .could_not_run;
+}
+
+fn writeFile(io: Io, path: []const u8, text: []const u8) bool {
+    Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = text }) catch |err| {
+        std.debug.print("zest: unable to write {s}: {t}\n", .{ path, err });
+        return false;
+    };
+    return true;
+}
+
+test {
+    _ = cli;
+    _ = plan;
+    _ = report;
+    _ = run;
+    _ = timings;
+}
+
+test "sameRelease compares major and minor only" {
+    try std.testing.expect(sameRelease("0.17.0", "0.17.1"));
+    try std.testing.expect(sameRelease("0.17.0-dev.2375+d8aab4878", "0.17.0"));
+    try std.testing.expect(!sameRelease("0.16.0", "0.17.0"));
+    try std.testing.expect(!sameRelease("", "0.17.0"));
+}
