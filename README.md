@@ -206,7 +206,14 @@ What a stamp holds, and what it leaves to you:
 - **Files the tests read at run time are yours to name**, with `--also`. The
   compiler never saw them. A directory given to `--also` is recorded whole,
   so a file added to it makes the stamp stale too (`.git`, `.zig-cache`,
-  `zig-out` and `zig-pkg` inside it are left out).
+  `zig-out` and `zig-pkg` inside it are left out). A link to a file is
+  recorded as that file's contents. A link to a directory is recorded as
+  where it points, not followed: name the directory to `--also` as well.
+- **A header is checked against this build when the cache can say which
+  build that is.** A C source compiled more than one way (Debug and
+  ReleaseFast, say) has an object in the cache for each. zest then records
+  the headers of all of them, and `stamp` does not refuse over a digest that
+  may be another build's.
 - **The compiler, the target and the build's options go in `--key`.** The
   Zig lib's files and the `builtin.zig` Zig generates per target and mode
   are not hashed again; the stamp counts them under `unchecked`. Fetched
