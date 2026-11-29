@@ -273,7 +273,7 @@ test "parse refuses what is not a stamp of this version" {
     try testing.expectError(error.NotAStamp, parse(a, "{\"zest_stamp\":1,\"files\":[]}"));
     try testing.expectError(error.NotAStamp, parse(a, try render(a, .{})));
     // A field from a later zest is ignored.
-    const later = try parse(a, "{\"zest_stamp\":1,\"host\":\"ares\",\"files\":[{\"path\":\"a\",\"digest\":\"0f\"}]}");
+    const later = try parse(a, "{\"zest_stamp\":1,\"host\":\"ci-mac\",\"files\":[{\"path\":\"a\",\"digest\":\"0f\"}]}");
     try testing.expectEqual(1, later.files.len);
 }
 
@@ -330,9 +330,9 @@ test "name is relative under the root and absolute outside it" {
 
     try testing.expect((try name(a, root ++ sep, root ++ sep ++ "build.zig")).inside);
 
-    const sibling = try name(a, root, root ++ "-native" ++ sep ++ "src" ++ sep ++ "root.zig");
+    const sibling = try name(a, root, root ++ "-old" ++ sep ++ "src" ++ sep ++ "root.zig");
     try testing.expect(!sibling.inside);
-    try testing.expectEqualStrings("/work/app-native/src/root.zig", sibling.path);
+    try testing.expectEqualStrings("/work/app-old/src/root.zig", sibling.path);
 
     try testing.expect(!(try name(a, root, sep ++ "usr" ++ sep ++ "include" ++ sep ++ "stdio.h")).inside);
     try testing.expect(!(try name(a, root, root)).inside);
