@@ -10,5 +10,6 @@
         "src",
         "test",
         "README.md",
+        "LICENSE",
     },
 }

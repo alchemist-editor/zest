@@ -18,8 +18,10 @@ the protocol `zig build test` uses, and adds what a large suite needs:
 zest needs no change to your tests, no custom test runner and no library:
 it talks to the stock runner inside the binary.
 
-> Early work. Written for and tested with Zig 0.17.0 on Linux. macOS and
-> Windows run in CI but have seen no real suite yet.
+> Young, and written for Zig 0.17.0 (the test protocol changes between Zig
+> releases). It runs every night in a large Zig codebase's CI on Linux, macOS
+> and Windows: suites of up to about 600 tests through `zest run`, and a
+> 2,300-test suite stamped and skipped through `zest stamp` and `zest fresh`.
 
 ## Build
 
@@ -355,3 +357,7 @@ has the same `tests` shape and works as `--timings` input.
 | `test/fixture.zig` | Tests that fail, leak, crash and hang on purpose; `zig build test` checks what zest makes of them, and that zest finds what the binary was built from. |
 | `action.yml` | The GitHub Actions step: build zest, add it to `PATH`. |
 | `test/consumer/` | A project that depends on zest and runs its tests with `addRun`. |
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
