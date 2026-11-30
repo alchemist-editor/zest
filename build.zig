@@ -71,6 +71,7 @@ pub const RunOptions = struct {
     timings: ?[]const u8 = null,
     report: ?[]const u8 = null,
     junit: ?[]const u8 = null,
+    ctrf: ?[]const u8 = null,
     stamp: ?Stamp = null,
 
     /// Arguments for the test binary itself.
@@ -133,6 +134,7 @@ pub fn addRun(b: *std.Build, tests: *std.Build.Step.Compile, options: RunOptions
     if (options.timings) |path| run.addArgs(&.{ "--timings", path });
     if (options.report) |path| run.addArgs(&.{ "--report", path });
     if (options.junit) |path| run.addArgs(&.{ "--junit", path });
+    if (options.ctrf) |path| run.addArgs(&.{ "--ctrf", path });
     if (options.stamp) |stamp| {
         run.addArgs(&.{ "--stamp", stamp.path, "--key", stamp.key });
         for (stamp.also) |path| run.addArgs(&.{ "--also", path });
@@ -335,6 +337,7 @@ fn addWholeRun(b: *std.Build, test_step: *std.Build.Step, exe: *std.Build.Step.C
     whole.addArgs(&.{ "--quiet", "--key", "the key" });
     const stamp = whole.addPrefixedOutputFileArg("--stamp=", "zest-test.stamp.json");
     const junit = whole.addPrefixedOutputFileArg("--junit=", "zest-test.xml");
+    const ctrf = whole.addPrefixedOutputFileArg("--ctrf=", "zest-test.ctrf.json");
     whole.addFileInput(b.path("build.zig"));
     whole.addFileInput(b.path("build.zig.zon"));
     // A system that cannot make a link skips the test that needs one.
@@ -354,6 +357,12 @@ fn addWholeRun(b: *std.Build, test_step: *std.Build.Step, exe: *std.Build.Step.C
         "\" failures=\"0\" errors=\"0\" skipped=\"",
         "<testcase classname=\"junit\" name=\"a long message is cut between characters\" time=\"",
         "</testsuite>\n</testsuites>\n",
+    } }).step);
+    test_step.dependOn(&b.addCheckFile(ctrf, .{ .expected_matches = &.{
+        "{\"reportFormat\":\"CTRF\",\"specVersion\":\"0.3.0\",\"generatedBy\":\"zest\",\"results\":{\n",
+        "\"failed\":0,\"skipped\":",
+        "{\"name\":\"output is one string per line\",\"testId\":\"ctrf.test.output is one string per line\",\"status\":\"passed\"",
+        "\"suite\":[\"zest-test\",\"ctrf\"]",
     } }).step);
 
     {

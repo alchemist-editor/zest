@@ -6,7 +6,8 @@ the protocol `zig build test` uses, and adds what a large suite needs:
 - **Shards.** Several copies of the test binary run at once, each with its
   own share of the tests, balanced by how long each test took last time.
 - **A time for every test**, a list of the slowest, and a results file, as
-  JSON or as the JUnit XML that CI systems show.
+  JSON, as the JUnit XML that CI systems show, or as
+  [CTRF](https://ctrf.io) JSON for test reporters that read any language's.
 - **Run or skip tests by name** from a list file. This is the hook for
   running only the tests a change can affect.
 - **One bad test costs one result.** A test that crashes the process or runs
@@ -126,12 +127,20 @@ What is shown:
 | `--slowest N` | List the N slowest tests at the end. Default 10. |
 | `--report FILE` | Write every result to FILE as JSON. |
 | `--junit FILE` | Write every result to FILE as JUnit XML. |
+| `--ctrf FILE` | Write every result to FILE as CTRF JSON (spec 0.3.0). |
 | `--stamp FILE` | When every test of the binary ran and passed, write its stamp to FILE. See [Skip what did not change](#skip-what-did-not-change). |
 
 zest makes the directory a file it writes goes in. In the JUnit file the
 binary is the suite and every test a case: `parser.test.empty input` is the
 case `empty input` of class `parser`. A failed test carries what it wrote to
 stderr; one that crashed, timed out or was never reached is an error.
+
+The CTRF file splits names the same way: the test above is named
+`empty input`, its suite is `["<binary>", "parser"]`, and its `testId` is
+the whole name Zig gave it. A failed test has a `message` and its stderr as
+the `trace`. CTRF has no status for a test that crashed, timed out or was
+never reached, so those are `other`, with zest's own word for it in
+`rawStatus`. With several shards, `threadId` names the test's shard.
 
 zest exits 0 when every test passed or skipped, 1 when one failed, crashed,
 timed out or could not run, and 2 when zest itself could not run.
@@ -260,7 +269,7 @@ const run = zest.addRun(b, tests, .{
 | `shards`, `timeout_seconds`, `seed` | How they run. `shards` is `.auto` or `.{ .count = N }`. |
 | `cwd` | Where the test binary runs, as a `LazyPath`: `b.path("../..")` for tests that read files from a repository's root above the build root. zest stays in the build root, so the other paths do not move. |
 | `quiet`, `show_output`, `slowest` | What is shown. |
-| `timings`, `report`, `junit` | Files to write. |
+| `timings`, `report`, `junit`, `ctrf` | Files to write. |
 | `stamp` | `.path`, `.key`, `.also`, and `.root` for a build root that is not the repository's. |
 | `binary_args` | Arguments for the test binary itself. |
 | `passthru` | Whether `zig build STEP -- ARGS` reaches zest. Default true. |
@@ -353,6 +362,7 @@ has the same `tests` shape and works as `--timings` input.
 | `src/select.zig` | `inputs`, `stamp` and `fresh`: reads the cache and hashes the files. |
 | `src/report.zig` | The lines, the summary and the results file. |
 | `src/junit.zig` | The results as JUnit XML. |
+| `src/ctrf.zig` | The results as CTRF JSON. |
 | `build.zig` | The build, and `addRun` for a project that depends on zest. |
 | `test/fixture.zig` | Tests that fail, leak, crash and hang on purpose; `zig build test` checks what zest makes of them, and that zest finds what the binary was built from. |
 | `action.yml` | The GitHub Actions step: build zest, add it to `PATH`. |
