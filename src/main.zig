@@ -7,6 +7,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const cli = @import("cli.zig");
+const ctrf = @import("ctrf.zig");
 const junit = @import("junit.zig");
 const plan = @import("plan.zig");
 const report = @import("report.zig");
@@ -267,6 +268,7 @@ fn runTests(init: std.process.Init, env: select.Env, options: cli.Options) !Exit
         .reporter = .{ .context = &printer, .report = Printer.print },
     };
 
+    const started_milliseconds = Io.Timestamp.now(io, .real).toMilliseconds();
     const started: Io.Clock.Timestamp = .now(io, .awake);
     var group: Io.Group = .init;
     for (lists, 0..) |list, shard| {
@@ -308,6 +310,7 @@ fn runTests(init: std.process.Init, env: select.Env, options: cli.Options) !Exit
         .results = results,
         .shard_count = shard_count,
         .wall_nanoseconds = wall_nanoseconds,
+        .started_milliseconds = started_milliseconds,
     };
     if (options.report) |path| {
         var out: Io.Writer.Allocating = .init(arena);
@@ -317,6 +320,11 @@ fn runTests(init: std.process.Init, env: select.Env, options: cli.Options) !Exit
     if (options.junit) |path| {
         var out: Io.Writer.Allocating = .init(arena);
         junit.write(&out.writer, document) catch return error.OutOfMemory;
+        wrote_files = writeFile(io, path, out.written()) and wrote_files;
+    }
+    if (options.ctrf) |path| {
+        var out: Io.Writer.Allocating = .init(arena);
+        ctrf.write(&out.writer, document) catch return error.OutOfMemory;
         wrote_files = writeFile(io, path, out.written()) and wrote_files;
     }
 
@@ -350,6 +358,7 @@ fn writeFile(io: Io, path: []const u8, text: []const u8) bool {
 
 test {
     _ = cli;
+    _ = ctrf;
     _ = junit;
     _ = plan;
     _ = report;

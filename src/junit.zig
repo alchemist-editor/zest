@@ -71,8 +71,8 @@ pub fn write(w: *Io.Writer, document: report.Document) Io.Writer.Error!void {
 /// One line on why a test has no pass: the leak or logged-error count for a
 /// test that returned no error, else a line of what it wrote. A failed
 /// expectation says what it expected first; a binary that went down has how
-/// it ended last.
-fn message(result: *const run.Result) []const u8 {
+/// it ended last. The CTRF file gives the same line.
+pub fn message(result: *const run.Result) []const u8 {
     const line = switch (result.status) {
         .fail => firstLine(result.output),
         else => lastLine(result.output),
@@ -118,14 +118,14 @@ fn cut(text: []const u8, limit: usize) []const u8 {
     return text[0..end];
 }
 
-const Name = struct { class: []const u8, case: []const u8 };
+pub const Name = struct { class: []const u8, case: []const u8 };
 
 /// Zig names a test `<where it is declared>.test.<its name>`, and a test of
 /// a declaration `<where>.decltest.<the declaration>`. The first marker is
 /// the one Zig wrote: what is before it is made of identifiers. A test with
 /// no name is `<where>.test_<n>`, split at its last dot, and a name with no
 /// dot at all goes under `fallback`.
-fn split(name: []const u8, fallback: []const u8) Name {
+pub fn split(name: []const u8, fallback: []const u8) Name {
     var at: ?usize = null;
     var marker_len: usize = 0;
     for ([_][]const u8{ ".test.", ".decltest." }) |marker| {

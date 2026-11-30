@@ -40,6 +40,8 @@ pub const usage =
     \\  --report FILE     Write every result to FILE as JSON.
     \\  --junit FILE      Write every result to FILE as JUnit XML, for what
     \\                    shows test results in CI.
+    \\  --ctrf FILE       Write every result to FILE as CTRF JSON (ctrf.io),
+    \\                    for test reporters that read any language's.
     \\
     \\Whether a binary has to run again:
     \\  inputs            Print the files TEST_BINARY was built from, as Zig's
@@ -98,6 +100,7 @@ pub const Options = struct {
     slowest: usize = 10,
     report: ?[]const u8 = null,
     junit: ?[]const u8 = null,
+    ctrf: ?[]const u8 = null,
     /// From `--stamp FILE`: what `zest stamp` would be asked after a run of
     /// every test that passed. Its binary is `binary`.
     stamp: ?Stamp = null,
@@ -278,6 +281,8 @@ fn parseRun(cursor: *Cursor, command: enum { run, list }) Error!?Options {
                 options.report = try cursor.value(option);
             } else if (option.is("--junit")) {
                 options.junit = try cursor.value(option);
+            } else if (option.is("--ctrf")) {
+                options.ctrf = try cursor.value(option);
             } else if (command == .run and option.is("--stamp")) {
                 stamp_out = try cursor.value(option);
             } else if (command == .run and option.is("--key")) {
@@ -430,6 +435,7 @@ test "run takes its defaults from a bare binary" {
     try testing.expectEqual(0, options.filters.len);
     try testing.expect(!options.quiet);
     try testing.expectEqual(null, options.junit);
+    try testing.expectEqual(null, options.ctrf);
     try testing.expectEqual(null, options.stamp);
 }
 
@@ -498,9 +504,11 @@ test "run writes JUnit XML and a stamp when asked" {
     const options = (try parseForTest(a, &.{
         "run",         "--junit=results.xml", "--key",        "zig 0.17.0 Debug", "bin",
         "--stamp",     "bin.stamp.json",      "--also",       "test/data",        "--root=..",
-        "--cache-dir", "c",                   "--build-root", "apps/editor",
+        "--cache-dir", "c",                   "--build-root", "apps/editor",      "--ctrf",
+        "ctrf.json",
     })).run;
     try testing.expectEqualStrings("results.xml", options.junit.?);
+    try testing.expectEqualStrings("ctrf.json", options.ctrf.?);
     const stamp = options.stamp.?;
     try testing.expectEqualStrings("bin", stamp.source.binary);
     try testing.expectEqualStrings("bin.stamp.json", stamp.out);
@@ -516,6 +524,7 @@ test "run writes JUnit XML and a stamp when asked" {
     // `list` runs nothing, so there is nothing for it to stamp.
     try expectUsage(a, &.{ "list", "bin", "--stamp", "s.json" }, "unknown option `--stamp`; try `zest help`");
     try testing.expectEqualStrings("r.xml", (try parseForTest(a, &.{ "list", "bin", "--junit", "r.xml" })).list.junit.?);
+    try testing.expectEqualStrings("r.json", (try parseForTest(a, &.{ "list", "bin", "--ctrf=r.json" })).list.ctrf.?);
 }
 
 test "inputs takes a binary and where its record is" {

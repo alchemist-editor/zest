@@ -116,6 +116,8 @@ pub const Document = struct {
     results: []const run.Result,
     shard_count: usize,
     wall_nanoseconds: u64,
+    /// When the run started, in milliseconds since the Unix epoch.
+    started_milliseconds: i64 = 0,
 };
 
 /// The results file. `tests` has the shape of a timings file, so a results
