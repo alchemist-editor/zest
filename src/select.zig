@@ -32,11 +32,58 @@ pub const Env = struct {
     out: *Io.Writer,
     /// Why it could not answer, and notes.
     err: *Io.Writer,
+    /// Tests only: the names of manifests to read as if another process
+    /// held Zig's lock on them, as Windows reports it.
+    held_for_test: []const []const u8 = &.{},
 
     fn fail(env: Env, comptime format: []const u8, args: anytype) Io.Writer.Error!void {
         try env.err.print("zest: " ++ format ++ "\n", args);
     }
 };
+
+/// A manifest's bytes, read the way Linux and macOS read it while another
+/// process holds it.
+///
+/// Zig locks a manifest while it checks or rebuilds its output, and a `zig
+/// build -j` runs steps that do so beside the step running zest. On Linux
+/// and macOS that lock is advisory and the read goes ahead. On Windows it is
+/// a byte-range lock and a read across it fails with `LockViolation`, but
+/// Zig locks only the first byte (`windows_lock_range_len` in
+/// `std.Io.Threaded`), so the rest is read and that byte left zero. It is
+/// the lowest byte of the first entry's size, which zest does not use: the
+/// paths and digests, and so the output digest, are those of the file.
+fn readManifest(env: Env, dir: Io.Dir, sub_path: []const u8, gpa: Allocator) ![]u8 {
+    const held = for (env.held_for_test) |name| {
+        if (std.mem.eql(u8, std.fs.path.basename(sub_path), name)) break true;
+    } else false;
+    if (!held) {
+        return dir.readFileAlloc(env.io, sub_path, gpa, .limited(file_limit)) catch |err| switch (err) {
+            error.LockViolation => readPastLock(env.io, dir, sub_path, gpa),
+            else => |e| return e,
+        };
+    }
+    return readPastLock(env.io, dir, sub_path, gpa);
+}
+
+/// All of a file but its locked first byte, which reads as zero.
+fn readPastLock(io: Io, dir: Io.Dir, sub_path: []const u8, gpa: Allocator) ![]u8 {
+    const file = try dir.openFile(io, sub_path, .{});
+    defer file.close(io);
+    const length = try file.length(io);
+    if (length > file_limit) return error.StreamTooLong;
+    const bytes = try gpa.alloc(u8, @intCast(length));
+    if (bytes.len == 0) return bytes;
+    // A manifest being rewritten may be shorter by now: what was read is
+    // what there is, as it would be on any system.
+    const read = file.readPositionalAll(io, bytes[1..], 1) catch |err| {
+        gpa.free(bytes);
+        return err;
+    };
+    bytes[0] = 0;
+    if (read + 1 == bytes.len) return bytes;
+    defer gpa.free(bytes);
+    return gpa.dupe(u8, bytes[0 .. read + 1]);
+}
 
 /// The largest manifest or stamp read.
 const file_limit = 1024 * 1024 * 1024;
@@ -170,7 +217,7 @@ fn collect(env: Env, source: cli.Source) !?Inputs {
         cwd;
     const root = if (source.root) |dir| try std.fs.path.resolveAlloc(arena, &.{ cwd, dir }) else cwd;
 
-    var index = readIndex(arena, env.gpa, io, cache, build_root) catch |err| switch (err) {
+    var index = readIndex(env, cache, build_root) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         else => {
             try env.fail("unable to read the manifests in {s}: {t}", .{ cache_path, err });
@@ -209,7 +256,7 @@ fn collect(env: Env, source: cli.Source) !?Inputs {
     try Pending.add(arena, &seen, &queue, first, true);
     while (queue.pop()) |pending| {
         const sub_path = try std.fmt.allocPrint(arena, "h" ++ std.fs.path.sep_str ++ "{s}", .{&manifest.toHex(pending.name)});
-        const bytes = cache.readFileAlloc(io, sub_path, arena, .limited(file_limit)) catch |err| switch (err) {
+        const bytes = readManifest(env, cache, sub_path, arena) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             else => {
                 try env.fail("unable to read {s} in {s}: {t}", .{ sub_path, cache_path, err });
@@ -406,7 +453,10 @@ fn isObjectSource(path: []const u8) bool {
     return false;
 }
 
-fn readIndex(arena: Allocator, gpa: Allocator, io: Io, cache: Io.Dir, build_root: []const u8) !Index {
+fn readIndex(env: Env, cache: Io.Dir, build_root: []const u8) !Index {
+    const arena = env.arena;
+    const gpa = env.gpa;
+    const io = env.io;
     var index: Index = .{};
     var manifests = cache.openDir(io, "h", .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return index,
@@ -418,7 +468,7 @@ fn readIndex(arena: Allocator, gpa: Allocator, io: Io, cache: Io.Dir, build_root
         const name = manifest.fromHex(entry.name) orelse continue;
         // A manifest another build is writing, or one that is not one, is
         // not the binary's.
-        const bytes = manifests.readFileAlloc(io, entry.name, gpa, .limited(file_limit)) catch |err| switch (err) {
+        const bytes = readManifest(env, manifests, entry.name, gpa) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             else => continue,
         };
@@ -957,6 +1007,33 @@ test "inputs says why it has no answer" {
     elsewhere.build_root = try project.absolute("shared");
     try testing.expectEqual(Outcome.failed, try inputs(project.env(), elsewhere));
     try testing.expect(std.mem.find(u8, project.err.written(), "none of the 4 files") != null);
+}
+
+test "a manifest another build step holds is read past its lock, as on Linux and macOS" {
+    const project: *TestProject = try .init();
+    defer project.deinit();
+    const expected = "app/c/add.c\napp/c/add.h\napp/src/note.txt\napp/src/root.zig\nshared/lib.zig\n";
+
+    // The binary's, the library's and the object's manifests all held, as
+    // `zig build -j` steps checking their own cache hits hold them on
+    // Windows: the same answer as with none held.
+    var env = project.env();
+    env.held_for_test = &.{ TestProject.binary_name, TestProject.library_name, TestProject.object_name };
+    try testing.expectEqual(Outcome.ok, try inputs(env, try project.source("app/zig-out/bin/my-tests")));
+    try testing.expectEqualStrings(expected, project.out.written());
+    try testing.expectEqualStrings("", project.err.written());
+
+    // Read past its first byte, a manifest has every entry's path and
+    // digest, and so the same output digest.
+    const arena = project.arena.allocator();
+    var cache = try project.tmp.dir.openDir(TestProject.io, "app/.zig-cache/h", .{});
+    defer cache.close(TestProject.io);
+    const whole = try cache.readFileAlloc(TestProject.io, TestProject.binary_name, arena, .unlimited);
+    const past_lock = try readPastLock(TestProject.io, cache, TestProject.binary_name, arena);
+    try testing.expectEqual(whole.len, past_lock.len);
+    try testing.expectEqualSlices(u8, whole[1..], past_lock[1..]);
+    const name = manifest.fromHex(TestProject.binary_name).?;
+    try testing.expectEqual(try manifest.outputDigest(name, whole), try manifest.outputDigest(name, past_lock));
 }
 
 test "stamp records the binary's files, the build script and more; fresh holds until one changes" {
