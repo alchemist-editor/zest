@@ -19,7 +19,7 @@ the protocol `zig build test` uses, and adds what a large suite needs:
 zest needs no change to your tests, no custom test runner and no library:
 it talks to the stock runner inside the binary.
 
-> Young, and written for Zig 0.17.0 (the test protocol changes between Zig
+> Young, and written for Zig 0.17.1 (the test protocol changes between Zig
 > releases). It runs every night in a large Zig codebase's CI on Linux, macOS
 > and Windows: suites of up to about 600 tests through `zest run`, and a
 > 2,300-test suite stamped and skipped through `zest stamp` and `zest fresh`.
@@ -67,7 +67,7 @@ A run prints a line a test, then what failed, the slowest tests and the
 counts:
 
 ```
-zest: 340 of 2310 tests in zig-out/bin/my-tests (Zig 0.17.0), 4 shards
+zest: 340 of 2310 tests in zig-out/bin/my-tests (Zig 0.17.1), 4 shards
 PASS    [1]       0.4 ms  parser.test.empty input
 FAIL    [3]      12.9 ms  parser.test.nested blocks
 expected 5, found 4
@@ -289,12 +289,12 @@ keeps one pays for it once.
 ```yaml
 - uses: mlugg/setup-zig@v2
   with:
-    version: 0.17.0
+    version: 0.17.1
 - uses: alchemist-editor/zest@COMMIT   # pin a commit
 - run: |
     zig build install                  # a build that installs its test binary
     zest run zig-out/bin/my-tests --junit results.xml \
-      --stamp "$ZIG_LOCAL_CACHE_DIR/my-tests.stamp.json" --key "zig 0.17.0, Debug, $RUNNER_OS"
+      --stamp "$ZIG_LOCAL_CACHE_DIR/my-tests.stamp.json" --key "zig 0.17.1, Debug, $RUNNER_OS"
 ```
 
 `optimize` (default `ReleaseSafe`) is how zest is built. The `bin` output is
